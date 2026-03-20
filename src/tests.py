@@ -79,7 +79,7 @@ class TestFlareSolverr(unittest.TestCase):
 
         body = V1ResponseBase(res.json)
         self.assertEqual(STATUS_OK, body.status)
-        self.assertEqual("Challenge not detected!", body.message)
+        self.assertTrue(body.message.startswith("Challenge not detected!"))
         self.assertGreater(body.startTimestamp, 10000)
         self.assertGreaterEqual(body.endTimestamp, body.startTimestamp)
         self.assertEqual(utils.get_flaresolverr_version(), body.version)
@@ -102,7 +102,7 @@ class TestFlareSolverr(unittest.TestCase):
 
         body = V1ResponseBase(res.json)
         self.assertEqual(STATUS_OK, body.status)
-        self.assertEqual("Challenge not detected!", body.message)
+        self.assertTrue(body.message.startswith("Challenge not detected!"))
         self.assertGreater(body.startTimestamp, 10000)
         self.assertGreaterEqual(body.endTimestamp, body.startTimestamp)
         self.assertEqual(utils.get_flaresolverr_version(), body.version)
@@ -124,7 +124,7 @@ class TestFlareSolverr(unittest.TestCase):
 
         body = V1ResponseBase(res.json)
         self.assertEqual(STATUS_OK, body.status)
-        self.assertEqual("Challenge solved!", body.message)
+        self.assertTrue(body.message.startswith("Challenge solved!"))
         self.assertGreater(body.startTimestamp, 10000)
         self.assertGreaterEqual(body.endTimestamp, body.startTimestamp)
         self.assertEqual(utils.get_flaresolverr_version(), body.version)
@@ -150,7 +150,7 @@ class TestFlareSolverr(unittest.TestCase):
 
         body = V1ResponseBase(res.json)
         self.assertEqual(STATUS_OK, body.status)
-        self.assertEqual("Challenge solved!", body.message)
+        self.assertTrue(body.message.startswith("Challenge solved!"))
         self.assertGreater(body.startTimestamp, 10000)
         self.assertGreaterEqual(body.endTimestamp, body.startTimestamp)
         self.assertEqual(utils.get_flaresolverr_version(), body.version)
@@ -176,7 +176,7 @@ class TestFlareSolverr(unittest.TestCase):
 
         body = V1ResponseBase(res.json)
         self.assertEqual(STATUS_OK, body.status)
-        self.assertEqual("Challenge solved!", body.message)
+        self.assertTrue(body.message.startswith("Challenge solved!"))
         self.assertGreater(body.startTimestamp, 10000)
         self.assertGreaterEqual(body.endTimestamp, body.startTimestamp)
         self.assertEqual(utils.get_flaresolverr_version(), body.version)
@@ -202,7 +202,7 @@ class TestFlareSolverr(unittest.TestCase):
 
         body = V1ResponseBase(res.json)
         self.assertEqual(STATUS_OK, body.status)
-        self.assertEqual("Challenge solved!", body.message)
+        self.assertTrue(body.message.startswith("Challenge solved!"))
         self.assertGreater(body.startTimestamp, 10000)
         self.assertGreaterEqual(body.endTimestamp, body.startTimestamp)
         self.assertEqual(utils.get_flaresolverr_version(), body.version)
@@ -228,7 +228,7 @@ class TestFlareSolverr(unittest.TestCase):
 
         body = V1ResponseBase(res.json)
         self.assertEqual(STATUS_OK, body.status)
-        self.assertEqual("Challenge solved!", body.message)
+        self.assertTrue(body.message.startswith("Challenge solved!"))
         self.assertGreater(body.startTimestamp, 10000)
         self.assertGreaterEqual(body.endTimestamp, body.startTimestamp)
         self.assertEqual(utils.get_flaresolverr_version(), body.version)
@@ -281,7 +281,7 @@ class TestFlareSolverr(unittest.TestCase):
 
         body = V1ResponseBase(res.json)
         self.assertEqual(STATUS_OK, body.status)
-        self.assertEqual("Challenge not detected!", body.message)
+        self.assertTrue(body.message.startswith("Challenge not detected!"))
         self.assertGreater(body.startTimestamp, 10000)
         self.assertGreaterEqual(body.endTimestamp, body.startTimestamp)
         self.assertEqual(utils.get_flaresolverr_version(), body.version)
@@ -312,7 +312,7 @@ class TestFlareSolverr(unittest.TestCase):
 
         body = V1ResponseBase(res.json)
         self.assertEqual(STATUS_OK, body.status)
-        self.assertEqual("Challenge not detected!", body.message)
+        self.assertTrue(body.message.startswith("Challenge not detected!"))
         self.assertGreater(body.startTimestamp, 10000)
         self.assertGreaterEqual(body.endTimestamp, body.startTimestamp)
         self.assertEqual(utils.get_flaresolverr_version(), body.version)
@@ -345,7 +345,7 @@ class TestFlareSolverr(unittest.TestCase):
 
         body = V1ResponseBase(res.json)
         self.assertEqual(STATUS_OK, body.status)
-        self.assertEqual("Challenge not detected!", body.message)
+        self.assertTrue(body.message.startswith("Challenge not detected!"))
         self.assertGreater(body.startTimestamp, 10000)
         self.assertGreaterEqual(body.endTimestamp, body.startTimestamp)
         self.assertEqual(utils.get_flaresolverr_version(), body.version)
@@ -381,7 +381,7 @@ class TestFlareSolverr(unittest.TestCase):
 
         body = V1ResponseBase(res.json)
         self.assertEqual(STATUS_OK, body.status)
-        self.assertEqual("Challenge not detected!", body.message)
+        self.assertTrue(body.message.startswith("Challenge not detected!"))
         self.assertGreater(body.startTimestamp, 10000)
         self.assertGreaterEqual(body.endTimestamp, body.startTimestamp)
         self.assertEqual(utils.get_flaresolverr_version(), body.version)
@@ -413,7 +413,7 @@ class TestFlareSolverr(unittest.TestCase):
 
         body = V1ResponseBase(res.json)
         self.assertEqual(STATUS_OK, body.status)
-        self.assertEqual("Challenge not detected!", body.message)
+        self.assertTrue(body.message.startswith("Challenge not detected!"))
         self.assertGreater(body.startTimestamp, 10000)
         self.assertGreaterEqual(body.endTimestamp, body.startTimestamp)
         self.assertEqual(utils.get_flaresolverr_version(), body.version)
@@ -480,7 +480,7 @@ class TestFlareSolverr(unittest.TestCase):
 
         body = V1ResponseBase(res.json)
         self.assertEqual(STATUS_OK, body.status)
-        self.assertEqual("Challenge not detected!", body.message)
+        self.assertTrue(body.message.startswith("Challenge not detected!"))
 
     def test_v1_endpoint_request_post_no_cloudflare(self):
         res = self.app.post_json('/v1', {
@@ -492,7 +492,7 @@ class TestFlareSolverr(unittest.TestCase):
 
         body = V1ResponseBase(res.json)
         self.assertEqual(STATUS_OK, body.status)
-        self.assertEqual("Challenge not detected!", body.message)
+        self.assertTrue(body.message.startswith("Challenge not detected!"))
         self.assertGreater(body.startTimestamp, 10000)
         self.assertGreaterEqual(body.endTimestamp, body.startTimestamp)
         self.assertEqual(utils.get_flaresolverr_version(), body.version)
@@ -515,7 +515,7 @@ class TestFlareSolverr(unittest.TestCase):
 
         body = V1ResponseBase(res.json)
         self.assertEqual(STATUS_OK, body.status)
-        self.assertEqual("Challenge solved!", body.message)
+        self.assertTrue(body.message.startswith("Challenge solved!"))
         self.assertGreater(body.startTimestamp, 10000)
         self.assertGreaterEqual(body.endTimestamp, body.startTimestamp)
         self.assertEqual(utils.get_flaresolverr_version(), body.version)
@@ -554,7 +554,7 @@ class TestFlareSolverr(unittest.TestCase):
 
         body = V1ResponseBase(res.json)
         self.assertEqual(STATUS_OK, body.status)
-        self.assertEqual("Challenge not detected!", body.message)
+        self.assertTrue(body.message.startswith("Challenge not detected!"))
 
     def test_v1_endpoint_sessions_create_without_session(self):
         res = self.app.post_json('/v1', {

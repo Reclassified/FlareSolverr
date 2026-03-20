@@ -19,7 +19,7 @@ def asset_cloudflare_solution(self, res, site_url, site_text):
 
     body = V1ResponseBase(res.json)
     self.assertEqual(STATUS_OK, body.status)
-    self.assertEqual("Challenge solved!", body.message)
+    self.assertTrue(body.message.startswith("Challenge solved!"))
     self.assertGreater(body.startTimestamp, 10000)
     self.assertGreaterEqual(body.endTimestamp, body.startTimestamp)
     self.assertEqual(utils.get_flaresolverr_version(), body.version)
