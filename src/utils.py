@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -6,18 +7,36 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import urllib.parse
 
-from selenium.webdriver.chrome.webdriver import WebDriver
-import undetected_chromedriver as uc
+import nodriver
 
 FLARESOLVERR_VERSION = None
 PLATFORM_VERSION = None
 CHROME_EXE_PATH = None
-CHROME_MAJOR_VERSION = None
 USER_AGENT = None
 XVFB_DISPLAY = None
-PATCHED_DRIVER_PATH = None
+
+# Persistent async event loop running in a background thread
+_loop = None
+_loop_thread = None
+
+
+def _ensure_event_loop():
+    global _loop, _loop_thread
+    if _loop is None:
+        _loop = asyncio.new_event_loop()
+        _loop_thread = threading.Thread(target=_loop.run_forever, daemon=True)
+        _loop_thread.start()
+
+
+def run_async(coro, timeout=None):
+    _ensure_event_loop()
+    if timeout:
+        coro = asyncio.wait_for(coro, timeout)
+    future = asyncio.run_coroutine_threadsafe(coro, _loop)
+    return future.result()
 
 
 def get_config_log_html() -> bool:
@@ -129,100 +148,76 @@ def create_proxy_extension(proxy: dict) -> str:
     return proxy_extension_dir
 
 
-def get_webdriver(proxy: dict = None) -> WebDriver:
-    global PATCHED_DRIVER_PATH, USER_AGENT
+async def get_browser(proxy: dict = None):
+    """Launch a nodriver browser and return (browser, tab)."""
     logging.debug('Launching web browser...')
 
-    # undetected_chromedriver
-    options = uc.ChromeOptions()
-    options.add_argument('--no-sandbox')
-    options.add_argument('--window-size=1920,1080')
-    options.add_argument('--disable-search-engine-choice-screen')
-    # todo: this param shows a warning in chrome head-full
-    options.add_argument('--disable-setuid-sandbox')
-    options.add_argument('--disable-dev-shm-usage')
-    # this option removes the zygote sandbox (it seems that the resolution is a bit faster)
-    options.add_argument('--no-zygote')
-    # attempt to fix Docker ARM32 build
+    browser_args = [
+        '--no-sandbox',
+        '--window-size=1920,1080',
+        '--disable-search-engine-choice-screen',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--no-zygote',
+        '--ignore-certificate-errors',
+        '--ignore-ssl-errors',
+    ]
+
     IS_ARMARCH = platform.machine().startswith(('arm', 'aarch'))
     if IS_ARMARCH:
-        options.add_argument('--disable-gpu-sandbox')
-    options.add_argument('--ignore-certificate-errors')
-    options.add_argument('--ignore-ssl-errors')
+        browser_args.append('--disable-gpu-sandbox')
 
     language = os.environ.get('LANG', None)
     if language is not None:
-        options.add_argument('--accept-lang=%s' % language)
+        browser_args.append('--accept-lang=%s' % language)
 
-    # Fix for Chrome 117 | https://github.com/FlareSolverr/FlareSolverr/issues/910
     if USER_AGENT is not None:
-        options.add_argument('--user-agent=%s' % USER_AGENT)
+        browser_args.append('--user-agent=%s' % USER_AGENT)
 
     proxy_extension_dir = None
     if proxy and all(key in proxy for key in ['url', 'username', 'password']):
         proxy_extension_dir = create_proxy_extension(proxy)
-        options.add_argument("--disable-features=DisableLoadExtensionCommandLineSwitch")
-        options.add_argument("--load-extension=%s" % os.path.abspath(proxy_extension_dir))
+        browser_args.append("--disable-features=DisableLoadExtensionCommandLineSwitch")
+        browser_args.append("--load-extension=%s" % os.path.abspath(proxy_extension_dir))
     elif proxy and 'url' in proxy:
         proxy_url = proxy['url']
-        logging.debug("Using webdriver proxy: %s", proxy_url)
-        options.add_argument('--proxy-server=%s' % proxy_url)
+        logging.debug("Using proxy: %s", proxy_url)
+        browser_args.append('--proxy-server=%s' % proxy_url)
 
-    # note: headless mode is detected (headless = True)
-    # we launch the browser in head-full mode with the window hidden
-    windows_headless = False
+    # Headless handling
+    use_headless = False
     if get_config_headless():
         if os.name == 'nt':
-            windows_headless = True
+            use_headless = True
         else:
             start_xvfb_display()
-    # For normal headless mode:
-    # options.add_argument('--headless')
 
-    # if we are inside the Docker container, we avoid downloading the driver
-    driver_exe_path = None
-    version_main = None
-    if os.path.exists("/app/chromedriver"):
-        # running inside Docker
-        driver_exe_path = "/app/chromedriver"
-    else:
-        version_main = get_chrome_major_version()
-        if PATCHED_DRIVER_PATH is not None:
-            driver_exe_path = PATCHED_DRIVER_PATH
-
-    # detect chrome path
     browser_executable_path = get_chrome_exe_path()
 
-    # downloads and patches the chromedriver
-    # if we don't set driver_executable_path it downloads, patches, and deletes the driver each time
     try:
-        driver = uc.Chrome(options=options, browser_executable_path=browser_executable_path,
-                           driver_executable_path=driver_exe_path, version_main=version_main,
-                           windows_headless=windows_headless, headless=get_config_headless())
+        browser = await nodriver.start(
+            browser_executable_path=browser_executable_path,
+            browser_args=browser_args,
+            headless=use_headless,
+        )
     except Exception as e:
         logging.error("Error starting Chrome: %s" % e)
-        # No point in continuing if we cannot retrieve the driver
         raise e
 
-    # save the patched driver to avoid re-downloads
-    if driver_exe_path is None:
-        PATCHED_DRIVER_PATH = os.path.join(driver.patcher.data_path, driver.patcher.exe_name)
-        if PATCHED_DRIVER_PATH != driver.patcher.executable_path:
-            shutil.copy(driver.patcher.executable_path, PATCHED_DRIVER_PATH)
-
-    # clean up proxy extension directory
+    # Clean up proxy extension directory
     if proxy_extension_dir is not None:
-        shutil.rmtree(proxy_extension_dir)
+        shutil.rmtree(proxy_extension_dir, ignore_errors=True)
 
-    # selenium vanilla
-    # options = webdriver.ChromeOptions()
-    # options.add_argument('--no-sandbox')
-    # options.add_argument('--window-size=1920,1080')
-    # options.add_argument('--disable-setuid-sandbox')
-    # options.add_argument('--disable-dev-shm-usage')
-    # driver = webdriver.Chrome(options=options)
+    tab = browser.main_tab
+    return browser, tab
 
-    return driver
+
+async def close_browser(browser):
+    """Gracefully close a nodriver browser."""
+    try:
+        browser.stop()
+    except Exception:
+        pass
 
 
 def get_chrome_exe_path() -> str:
@@ -242,95 +237,44 @@ def get_chrome_exe_path() -> str:
     if os.path.exists(chrome_path):
         CHROME_EXE_PATH = chrome_path
         return CHROME_EXE_PATH
-    # system
-    CHROME_EXE_PATH = uc.find_chrome_executable()
+    # system - use nodriver's built-in detection
+    from nodriver import start
+    # nodriver auto-detects Chrome; try common locations
+    if os.name == 'nt':
+        for path in [
+            os.path.expandvars(r'%PROGRAMFILES%\Google\Chrome\Application\chrome.exe'),
+            os.path.expandvars(r'%PROGRAMFILES(X86)%\Google\Chrome\Application\chrome.exe'),
+            os.path.expandvars(r'%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe'),
+        ]:
+            if os.path.exists(path):
+                CHROME_EXE_PATH = path
+                return CHROME_EXE_PATH
+    else:
+        for path in ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome',
+                      '/usr/bin/google-chrome-stable']:
+            if os.path.exists(path):
+                CHROME_EXE_PATH = path
+                return CHROME_EXE_PATH
+    # Let nodriver figure it out - return None so nodriver uses its default
+    CHROME_EXE_PATH = None
     return CHROME_EXE_PATH
 
 
-def get_chrome_major_version() -> str:
-    global CHROME_MAJOR_VERSION
-    if CHROME_MAJOR_VERSION is not None:
-        return CHROME_MAJOR_VERSION
-
-    if os.name == 'nt':
-        # Example: '104.0.5112.79'
-        try:
-            complete_version = extract_version_nt_executable(get_chrome_exe_path())
-        except Exception:
-            try:
-                complete_version = extract_version_nt_registry()
-            except Exception:
-                # Example: '104.0.5112.79'
-                complete_version = extract_version_nt_folder()
-    else:
-        chrome_path = get_chrome_exe_path()
-        process = os.popen(f'"{chrome_path}" --version')
-        # Example 1: 'Chromium 104.0.5112.79 Arch Linux\n'
-        # Example 2: 'Google Chrome 104.0.5112.79 Arch Linux\n'
-        complete_version = process.read()
-        process.close()
-
-    CHROME_MAJOR_VERSION = complete_version.split('.')[0].split(' ')[-1]
-    return CHROME_MAJOR_VERSION
-
-
-def extract_version_nt_executable(exe_path: str) -> str:
-    import pefile
-    pe = pefile.PE(exe_path, fast_load=True)
-    pe.parse_data_directories(
-        directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]]
-    )
-    return pe.FileInfo[0][0].StringTable[0].entries[b"FileVersion"].decode('utf-8')
-
-
-def extract_version_nt_registry() -> str:
-    stream = os.popen(
-        'reg query "HKLM\\SOFTWARE\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Google Chrome"')
-    output = stream.read()
-    google_version = ''
-    for letter in output[output.rindex('DisplayVersion    REG_SZ') + 24:]:
-        if letter != '\n':
-            google_version += letter
-        else:
-            break
-    return google_version.strip()
-
-
-def extract_version_nt_folder() -> str:
-    # Check if the Chrome folder exists in the x32 or x64 Program Files folders.
-    for i in range(2):
-        path = 'C:\\Program Files' + (' (x86)' if i else '') + '\\Google\\Chrome\\Application'
-        if os.path.isdir(path):
-            paths = [f.path for f in os.scandir(path) if f.is_dir()]
-            for path in paths:
-                filename = os.path.basename(path)
-                pattern = r'\d+\.\d+\.\d+\.\d+'
-                match = re.search(pattern, filename)
-                if match and match.group():
-                    # Found a Chrome version.
-                    return match.group(0)
-    return ''
-
-
-def get_user_agent(driver=None) -> str:
+def get_user_agent() -> str:
     global USER_AGENT
     if USER_AGENT is not None:
         return USER_AGENT
 
     try:
-        if driver is None:
-            driver = get_webdriver()
-        USER_AGENT = driver.execute_script("return navigator.userAgent")
-        # Fix for Chrome 117 | https://github.com/FlareSolverr/FlareSolverr/issues/910
+        browser, tab = run_async(get_browser())
+        USER_AGENT = run_async(tab.evaluate("navigator.userAgent"))
         USER_AGENT = re.sub('HEADLESS', '', USER_AGENT, flags=re.IGNORECASE)
         return USER_AGENT
     except Exception as e:
         raise Exception("Error getting browser User-Agent. " + str(e))
     finally:
-        if driver is not None:
-            if PLATFORM_VERSION == "nt":
-                driver.close()
-            driver.quit()
+        if browser is not None:
+            run_async(close_browser(browser))
 
 
 def start_xvfb_display():

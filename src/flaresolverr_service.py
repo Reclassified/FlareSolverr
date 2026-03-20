@@ -1,22 +1,20 @@
+import asyncio
 import logging
+import os
 import platform
-import sys
 import time
 from datetime import timedelta
 from html import escape
-from urllib.parse import unquote, quote
+from urllib.parse import unquote, quote, urlparse
 
-from func_timeout import FunctionTimedOut, func_timeout
-from selenium.common import TimeoutException
-from selenium.webdriver.chrome.webdriver import WebDriver
-from selenium.webdriver.common.by import By
-from selenium.webdriver.common.keys import Keys
-from selenium.webdriver.support.expected_conditions import (
-    presence_of_element_located, staleness_of, title_is)
-from selenium.webdriver.common.action_chains import ActionChains
-from selenium.webdriver.support.wait import WebDriverWait
+import nodriver.cdp.input_ as cdp_input
+import nodriver.cdp.network as cdp_network
+import nodriver.cdp.page as cdp_page
+import nodriver.cdp.storage as cdp_storage
+from nodriver.cdp.network import CookieParam
 
 import utils
+from captcha_solvers import get_solver
 from dtos import (STATUS_ERROR, STATUS_OK, ChallengeResolutionResultT,
                   ChallengeResolutionT, HealthResponse, IndexResponse,
                   V1RequestBase, V1ResponseBase)
@@ -42,7 +40,12 @@ CHALLENGE_TITLES = [
 ]
 CHALLENGE_SELECTORS = [
     # Cloudflare
-    '#cf-challenge-running', '.ray_id', '.attack-box', '#cf-please-wait', '#challenge-spinner', '#trk_jschal_js', '#turnstile-wrapper', '.lds-ring',
+    '#cf-challenge-running', '.ray_id', '.attack-box', '#cf-please-wait',
+    '#challenge-spinner', '#trk_jschal_js', '#turnstile-wrapper', '.lds-ring',
+    # Newer Cloudflare
+    '#challenge-stage', '#challenge-body-text', 'div.cf-browser-verification',
+    # Turnstile iframe
+    'iframe[src*="challenges.cloudflare.com"]',
     # Custom CloudFlare for EbookParadijs, Film-Paleis, MuziekFabriek and Puur-Hollands
     'td.info #js_info',
     # Fairlane / pararius.com
@@ -50,11 +53,45 @@ CHALLENGE_SELECTORS = [
 ]
 
 TURNSTILE_SELECTORS = [
-    "input[name='cf-turnstile-response']"
+    "input[name='cf-turnstile-response']",
+    'iframe[src*="challenges.cloudflare.com"]',
+    '#turnstile-wrapper',
+    '.cf-turnstile',
 ]
 
 SHORT_TIMEOUT = 1
 SESSIONS_STORAGE = SessionsStorage()
+SOLVE_WAIT = int(os.environ.get('SOLVE_WAIT', '0'))
+
+# Cookie cache
+cookie_cache = {}  # { domain: { cookies, timestamp, user_agent } }
+CACHE_TTL = int(os.environ.get('COOKIE_CACHE_TTL', '1800'))  # 30 min default
+
+_captcha_solver = None
+
+
+def _get_captcha_solver():
+    global _captcha_solver
+    if _captcha_solver is None:
+        _captcha_solver = get_solver()
+    return _captcha_solver
+
+
+def _get_cached_cookies(url):
+    domain = urlparse(url).netloc
+    entry = cookie_cache.get(domain)
+    if entry and time.time() - entry['timestamp'] < CACHE_TTL:
+        return entry
+    return None
+
+
+def _cache_cookies(url, cookies, user_agent):
+    domain = urlparse(url).netloc
+    cookie_cache[domain] = {
+        'cookies': cookies,
+        'user_agent': user_agent,
+        'timestamp': time.time()
+    }
 
 
 def test_browser_installation():
@@ -63,17 +100,9 @@ def test_browser_installation():
 
     chrome_exe_path = utils.get_chrome_exe_path()
     if chrome_exe_path is None:
-        logging.error("Chrome / Chromium web browser not installed!")
-        sys.exit(1)
+        logging.warning("Chrome / Chromium path not detected, nodriver will attempt auto-detection.")
     else:
         logging.info("Chrome / Chromium path: " + chrome_exe_path)
-
-    chrome_major_version = utils.get_chrome_major_version()
-    if chrome_major_version == '':
-        logging.error("Chrome / Chromium version not detected!")
-        sys.exit(1)
-    else:
-        logging.info("Chrome / Chromium major version: " + chrome_major_version)
 
     logging.info("Launching web browser...")
     user_agent = utils.get_user_agent()
@@ -158,11 +187,31 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
     if req.download is not None:
         logging.warning("Request parameter 'download' was removed in FlareSolverr v2.")
 
+    # Check cookie cache
+    cached = _get_cached_cookies(req.url)
+    if cached and not req.session:
+        logging.info("Returning cached cookies for %s", urlparse(req.url).netloc)
+        res = V1ResponseBase({})
+        res.status = STATUS_OK
+        res.message = "Challenge not detected! (cached)"
+        challenge_res = ChallengeResolutionResultT({})
+        challenge_res.url = req.url
+        challenge_res.status = 200
+        challenge_res.cookies = cached['cookies']
+        challenge_res.userAgent = cached['user_agent']
+        res.solution = challenge_res
+        return res
+
     challenge_res = _resolve_challenge(req, 'GET')
     res = V1ResponseBase({})
     res.status = challenge_res.status
     res.message = challenge_res.message
     res.solution = challenge_res.result
+
+    # Cache cookies on success
+    if challenge_res.status == STATUS_OK and challenge_res.result:
+        _cache_cookies(req.url, challenge_res.result.cookies, challenge_res.result.userAgent)
+
     return res
 
 
@@ -175,11 +224,31 @@ def _cmd_request_post(req: V1RequestBase) -> V1ResponseBase:
     if req.download is not None:
         logging.warning("Request parameter 'download' was removed in FlareSolverr v2.")
 
+    # Check cookie cache
+    cached = _get_cached_cookies(req.url)
+    if cached and not req.session:
+        logging.info("Returning cached cookies for %s", urlparse(req.url).netloc)
+        res = V1ResponseBase({})
+        res.status = STATUS_OK
+        res.message = "Challenge not detected! (cached)"
+        challenge_res = ChallengeResolutionResultT({})
+        challenge_res.url = req.url
+        challenge_res.status = 200
+        challenge_res.cookies = cached['cookies']
+        challenge_res.userAgent = cached['user_agent']
+        res.solution = challenge_res
+        return res
+
     challenge_res = _resolve_challenge(req, 'POST')
     res = V1ResponseBase({})
     res.status = challenge_res.status
     res.message = challenge_res.message
     res.solution = challenge_res.result
+
+    # Cache cookies on success
+    if challenge_res.status == STATUS_OK and challenge_res.result:
+        _cache_cookies(req.url, challenge_res.result.cookies, challenge_res.result.userAgent)
+
     return res
 
 
@@ -228,7 +297,7 @@ def _cmd_sessions_destroy(req: V1RequestBase) -> V1ResponseBase:
 
 def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
     timeout = int(req.maxTimeout) / 1000
-    driver = None
+    browser, tab = None, None
     try:
         if req.session:
             session_id = req.session
@@ -241,70 +310,81 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
                 logging.debug(f"existing session is used to perform the request (session_id={session_id}, "
                               f"lifetime={str(session.lifetime())}, ttl={str(ttl)})")
 
-            driver = session.driver
+            browser = session.browser
+            tab = session.tab
         else:
-            driver = utils.get_webdriver(req.proxy)
-            logging.debug('New instance of webdriver has been created to perform the request')
-        return func_timeout(timeout, _evil_logic, (req, driver, method))
-    except FunctionTimedOut:
+            browser, tab = utils.run_async(utils.get_browser(req.proxy))
+            logging.debug('New browser instance created to perform the request')
+        return utils.run_async(_evil_logic_async(req, browser, tab, method), timeout=timeout)
+    except (asyncio.TimeoutError, TimeoutError):
         raise Exception(f'Error solving the challenge. Timeout after {timeout} seconds.')
     except Exception as e:
         raise Exception('Error solving the challenge. ' + str(e).replace('\n', '\\n'))
     finally:
-        if not req.session and driver is not None:
-            if utils.PLATFORM_VERSION == "nt":
-                driver.close()
-            driver.quit()
-            logging.debug('A used instance of webdriver has been destroyed')
+        if not req.session and browser is not None:
+            utils.run_async(utils.close_browser(browser))
+            logging.debug('A used browser instance has been destroyed')
 
 
-def click_verify(driver: WebDriver, num_tabs: int = 1):
+async def click_verify_async(tab, num_tabs: int = 1):
     try:
         logging.debug("Try to find the Cloudflare verify checkbox...")
-        actions = ActionChains(driver)
-        actions.pause(5)
+        await asyncio.sleep(5)
         for _ in range(num_tabs):
-            actions.send_keys(Keys.TAB).pause(0.1)
-        actions.pause(1)
-        actions.send_keys(Keys.SPACE).perform()
-        
+            await tab.send(cdp_input.dispatch_key_event(
+                type_="keyDown", key="Tab", code="Tab",
+                windows_virtual_key_code=9, native_virtual_key_code=9
+            ))
+            await tab.send(cdp_input.dispatch_key_event(
+                type_="keyUp", key="Tab", code="Tab",
+                windows_virtual_key_code=9, native_virtual_key_code=9
+            ))
+            await asyncio.sleep(0.1)
+        await asyncio.sleep(1)
+        await tab.send(cdp_input.dispatch_key_event(
+            type_="keyDown", key=" ", code="Space",
+            windows_virtual_key_code=32, native_virtual_key_code=32
+        ))
+        await tab.send(cdp_input.dispatch_key_event(
+            type_="keyUp", key=" ", code="Space",
+            windows_virtual_key_code=32, native_virtual_key_code=32
+        ))
         logging.debug(f"Cloudflare verify checkbox clicked after {num_tabs} tabs!")
     except Exception:
         logging.debug("Cloudflare verify checkbox not found on the page.")
-    finally:
-        driver.switch_to.default_content()
 
+    # Try to find and click the "Verify you are human" button
     try:
         logging.debug("Try to find the Cloudflare 'Verify you are human' button...")
-        button = driver.find_element(
-            by=By.XPATH,
-            value="//input[@type='button' and @value='Verify you are human']",
-        )
+        button = await tab.find("Verify you are human", best_match=True)
         if button:
-            actions = ActionChains(driver)
-            actions.move_to_element_with_offset(button, 5, 7)
-            actions.click(button)
-            actions.perform()
+            await button.click()
             logging.debug("The Cloudflare 'Verify you are human' button found and clicked!")
     except Exception:
         logging.debug("The Cloudflare 'Verify you are human' button not found on the page.")
 
-    time.sleep(2)
+    await asyncio.sleep(2)
 
-def _get_turnstile_token(driver: WebDriver, tabs: int):
-    token_input = driver.find_element(By.CSS_SELECTOR, "input[name='cf-turnstile-response']")
-    current_value = token_input.get_attribute("value")
+
+async def _get_turnstile_token_async(tab, tabs: int):
+    token_value = await tab.evaluate(
+        "document.querySelector(\"input[name='cf-turnstile-response']\")?.value || ''"
+    )
+    current_value = token_value
+
     while True:
-        click_verify(driver, num_tabs=tabs)
-        turnstile_token = token_input.get_attribute("value")
-        if turnstile_token:
-            if turnstile_token != current_value:
-                logging.info(f"Turnstile token: {turnstile_token}")
-                return turnstile_token
-        logging.debug(f"Failed to extract token possibly click failed")        
+        await click_verify_async(tab, num_tabs=tabs)
+        token_value = await tab.evaluate(
+            "document.querySelector(\"input[name='cf-turnstile-response']\")?.value || ''"
+        )
+        if token_value and token_value != current_value:
+            logging.info(f"Turnstile token: {token_value}")
+            return token_value
 
-        # reset focus
-        driver.execute_script("""
+        logging.debug("Failed to extract token, possibly click failed")
+
+        # Reset focus
+        await tab.evaluate("""
             let el = document.createElement('button');
             el.style.position='fixed';
             el.style.top='0';
@@ -312,150 +392,226 @@ def _get_turnstile_token(driver: WebDriver, tabs: int):
             document.body.prepend(el);
             el.focus();
         """)
-        time.sleep(1)
+        await asyncio.sleep(1)
 
-def _resolve_turnstile_captcha(req: V1RequestBase, driver: WebDriver):
+
+async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab):
     turnstile_token = None
+
+    # Try API-based solver first if configured
+    solver = _get_captcha_solver()
+    if solver.__class__.__name__ != 'NoOpSolver':
+        try:
+            sitekey = await tab.evaluate(
+                "document.querySelector('.cf-turnstile')?.getAttribute('data-sitekey') || "
+                "document.querySelector('[data-sitekey]')?.getAttribute('data-sitekey') || ''"
+            )
+            if sitekey:
+                logging.info("Attempting API-based Turnstile solve with sitekey: %s", sitekey)
+                token = await solver.solve_turnstile(sitekey, req.url)
+                if token:
+                    # Inject the token
+                    await tab.evaluate(
+                        f"document.querySelector(\"input[name='cf-turnstile-response']\").value = '{token}'"
+                    )
+                    # Try to submit the form
+                    await tab.evaluate(
+                        "document.querySelector('form')?.submit()"
+                    )
+                    await asyncio.sleep(2)
+                    return token
+        except Exception as e:
+            logging.debug("API-based Turnstile solve failed: %s", str(e))
+
+    # Fall back to click-based solving
     if req.tabs_till_verify is not None:
         logging.debug(f'Navigating to... {req.url} in order to pass the turnstile challenge')
-        driver.get(req.url)
+        await tab.get(req.url)
 
         turnstile_challenge_found = False
         for selector in TURNSTILE_SELECTORS:
-            found_elements = driver.find_elements(By.CSS_SELECTOR, selector)   
-            if len(found_elements) > 0:
-                turnstile_challenge_found = True
-                logging.info("Turnstile challenge detected. Selector found: " + selector)
-                break
+            try:
+                el = await tab.query_selector(selector)
+                if el:
+                    turnstile_challenge_found = True
+                    logging.info("Turnstile challenge detected. Selector found: " + selector)
+                    break
+            except Exception:
+                continue
+
         if turnstile_challenge_found:
-            turnstile_token = _get_turnstile_token(driver=driver, tabs=req.tabs_till_verify)
+            turnstile_token = await _get_turnstile_token_async(tab=tab, tabs=req.tabs_till_verify)
         else:
-            logging.debug(f'Turnstile challenge not found')
+            logging.debug('Turnstile challenge not found')
+
     return turnstile_token
 
-def _evil_logic(req: V1RequestBase, driver: WebDriver, method: str) -> ChallengeResolutionT:
+
+async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> ChallengeResolutionT:
     res = ChallengeResolutionT({})
     res.status = STATUS_OK
     res.message = ""
 
-    # optionally block resources like images/css/fonts using CDP
+    # Optionally block resources like images/css/fonts using CDP
     disable_media = utils.get_config_disable_media()
     if req.disableMedia is not None:
         disable_media = req.disableMedia
     if disable_media:
         block_urls = [
-            # Images
             "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.bmp", "*.svg", "*.ico",
             "*.PNG", "*.JPG", "*.JPEG", "*.GIF", "*.WEBP", "*.BMP", "*.SVG", "*.ICO",
             "*.tiff", "*.tif", "*.jpe", "*.apng", "*.avif", "*.heic", "*.heif",
             "*.TIFF", "*.TIF", "*.JPE", "*.APNG", "*.AVIF", "*.HEIC", "*.HEIF",
-            # Stylesheets
-            "*.css",
-            "*.CSS",
-            # Fonts
+            "*.css", "*.CSS",
             "*.woff", "*.woff2", "*.ttf", "*.otf", "*.eot",
             "*.WOFF", "*.WOFF2", "*.TTF", "*.OTF", "*.EOT"
         ]
         try:
             logging.debug("Network.setBlockedURLs: %s", block_urls)
-            driver.execute_cdp_cmd("Network.enable", {})
-            driver.execute_cdp_cmd("Network.setBlockedURLs", {"urls": block_urls})
+            await tab.send(cdp_network.enable())
+            await tab.send(cdp_network.set_blocked_ur_ls(urls=block_urls))
         except Exception:
-            # if CDP commands are not available or fail, ignore and continue
-            logging.debug("Network.setBlockedURLs failed or unsupported on this webdriver")
+            logging.debug("Network.setBlockedURLs failed or unsupported")
 
-    # navigate to the page
+    # Navigate to the page
     logging.debug(f"Navigating to... {req.url}")
     turnstile_token = None
 
     if method == "POST":
-        _post_request(req, driver)
+        await _post_request_async(req, tab)
     else:
         if req.tabs_till_verify is None:
-            driver.get(req.url)
+            await tab.get(req.url)
         else:
-            turnstile_token = _resolve_turnstile_captcha(req, driver)
+            turnstile_token = await _resolve_turnstile_captcha_async(req, browser, tab)
 
-    # set cookies if required
+    # Set cookies if required
     if req.cookies is not None and len(req.cookies) > 0:
-        logging.debug(f'Setting cookies...')
-        for cookie in req.cookies:
-            driver.delete_cookie(cookie['name'])
-            driver.add_cookie(cookie)
-        # reload the page
+        logging.debug('Setting cookies...')
+        try:
+            cookie_params = [
+                CookieParam(
+                    name=cookie['name'],
+                    value=cookie['value'],
+                    domain=cookie.get('domain', ''),
+                    path=cookie.get('path', '/'),
+                )
+                for cookie in req.cookies
+            ]
+            await tab.send(cdp_storage.set_cookies(cookie_params))
+        except Exception as e:
+            logging.debug("Failed to set cookies: %s", str(e))
+        # Reload the page
         if method == 'POST':
-            _post_request(req, driver)
+            await _post_request_async(req, tab)
         else:
-            driver.get(req.url)
+            await tab.get(req.url)
 
-    # wait for the page
+    # Wait for the page
+    page_source = await tab.get_content()
     if utils.get_config_log_html():
-        logging.debug(f"Response HTML:\n{driver.page_source}")
-    html_element = driver.find_element(By.TAG_NAME, "html")
-    page_title = driver.title
+        logging.debug(f"Response HTML:\n{page_source}")
+    page_title = await tab.evaluate("document.title")
 
-    # find access denied titles
+    # Find access denied titles
     for title in ACCESS_DENIED_TITLES:
-        if page_title.startswith(title):
+        if page_title and page_title.startswith(title):
             raise Exception('Cloudflare has blocked this request. '
                             'Probably your IP is banned for this site, check in your web browser.')
-    # find access denied selectors
+    # Find access denied selectors
     for selector in ACCESS_DENIED_SELECTORS:
-        found_elements = driver.find_elements(By.CSS_SELECTOR, selector)
-        if len(found_elements) > 0:
-            raise Exception('Cloudflare has blocked this request. '
-                            'Probably your IP is banned for this site, check in your web browser.')
+        try:
+            el = await tab.query_selector(selector)
+            if el:
+                raise Exception('Cloudflare has blocked this request. '
+                                'Probably your IP is banned for this site, check in your web browser.')
+        except Exception as e:
+            if 'Cloudflare has blocked' in str(e):
+                raise
+            continue
 
-    # find challenge by title
+    # Find challenge by title
     challenge_found = False
     for title in CHALLENGE_TITLES:
-        if title.lower() == page_title.lower():
+        if page_title and title.lower() == page_title.lower():
             challenge_found = True
             logging.info("Challenge detected. Title found: " + page_title)
             break
     if not challenge_found:
-        # find challenge by selectors
+        # Find challenge by selectors
         for selector in CHALLENGE_SELECTORS:
-            found_elements = driver.find_elements(By.CSS_SELECTOR, selector)
-            if len(found_elements) > 0:
-                challenge_found = True
-                logging.info("Challenge detected. Selector found: " + selector)
-                break
+            try:
+                el = await tab.query_selector(selector)
+                if el:
+                    challenge_found = True
+                    logging.info("Challenge detected. Selector found: " + selector)
+                    break
+            except Exception:
+                continue
 
     attempt = 0
     if challenge_found:
         while True:
-            try:
-                attempt = attempt + 1
-                # wait until the title changes
-                for title in CHALLENGE_TITLES:
-                    logging.debug("Waiting for title (attempt " + str(attempt) + "): " + title)
-                    WebDriverWait(driver, SHORT_TIMEOUT).until_not(title_is(title))
+            attempt += 1
+            logging.debug("Waiting for challenge to be solved (attempt %d)...", attempt)
 
-                # then wait until all the selectors disappear
+            await asyncio.sleep(SHORT_TIMEOUT)
+
+            # Check if title has changed
+            current_title = await tab.evaluate("document.title")
+            title_changed = True
+            for title in CHALLENGE_TITLES:
+                if current_title and title.lower() == current_title.lower():
+                    title_changed = False
+                    break
+
+            if title_changed:
+                # Check if selectors have disappeared
+                selectors_gone = True
                 for selector in CHALLENGE_SELECTORS:
-                    logging.debug("Waiting for selector (attempt " + str(attempt) + "): " + selector)
-                    WebDriverWait(driver, SHORT_TIMEOUT).until_not(
-                        presence_of_element_located((By.CSS_SELECTOR, selector)))
+                    try:
+                        el = await tab.query_selector(selector)
+                        if el:
+                            selectors_gone = False
+                            break
+                    except Exception:
+                        continue
 
-                # all elements not found
-                break
+                if selectors_gone:
+                    break
 
-            except TimeoutException:
-                logging.debug("Timeout waiting for selector")
+            # Click verify if stuck
+            await click_verify_async(tab)
 
-                click_verify(driver)
+            # Check for Turnstile and try API solve
+            if attempt % 3 == 0:
+                solver = _get_captcha_solver()
+                if solver.__class__.__name__ != 'NoOpSolver':
+                    try:
+                        sitekey = await tab.evaluate(
+                            "document.querySelector('.cf-turnstile')?.getAttribute('data-sitekey') || "
+                            "document.querySelector('[data-sitekey]')?.getAttribute('data-sitekey') || ''"
+                        )
+                        if sitekey:
+                            token = await solver.solve_turnstile(sitekey, req.url)
+                            if token:
+                                await tab.evaluate(
+                                    f"document.querySelector(\"input[name='cf-turnstile-response']\").value = '{token}'"
+                                )
+                                await tab.evaluate("document.querySelector('form')?.submit()")
+                                await asyncio.sleep(2)
+                                turnstile_token = token
+                    except Exception:
+                        pass
 
-                # update the html (cloudflare reloads the page every 5 s)
-                html_element = driver.find_element(By.TAG_NAME, "html")
-
-        # waits until cloudflare redirection ends
+        # Wait for redirect
         logging.debug("Waiting for redirect")
-        # noinspection PyBroadException
-        try:
-            WebDriverWait(driver, SHORT_TIMEOUT).until(staleness_of(html_element))
-        except Exception:
-            logging.debug("Timeout waiting for redirect")
+        await asyncio.sleep(SHORT_TIMEOUT)
+
+        # Post-solve wait
+        if SOLVE_WAIT > 0:
+            logging.debug("Post-solve wait: %d seconds", SOLVE_WAIT)
+            await asyncio.sleep(SOLVE_WAIT)
 
         logging.info("Challenge solved!")
         res.message = "Challenge solved!"
@@ -464,48 +620,69 @@ def _evil_logic(req: V1RequestBase, driver: WebDriver, method: str) -> Challenge
         res.message = "Challenge not detected!"
 
     challenge_res = ChallengeResolutionResultT({})
-    challenge_res.url = driver.current_url
-    challenge_res.status = 200  # todo: fix, selenium not provides this info
-    challenge_res.cookies = driver.get_cookies()
-    challenge_res.userAgent = utils.get_user_agent(driver)
+    challenge_res.url = await tab.evaluate("window.location.href")
+    challenge_res.status = 200
+
+    # Get cookies
+    try:
+        all_cookies = await browser.cookies.get_all()
+        challenge_res.cookies = [
+            {
+                'name': c.name,
+                'value': c.value,
+                'domain': c.domain,
+                'path': c.path,
+                'expires': c.expires if c.expires else -1,
+                'httpOnly': c.http_only,
+                'secure': c.secure,
+                'sameSite': c.same_site.value if c.same_site else 'None',
+            }
+            for c in all_cookies
+        ]
+    except Exception as e:
+        logging.debug("Error getting cookies: %s", str(e))
+        challenge_res.cookies = []
+
+    challenge_res.userAgent = utils.get_user_agent()
     challenge_res.turnstile_token = turnstile_token
 
     if not req.returnOnlyCookies:
-        challenge_res.headers = {}  # todo: fix, selenium not provides this info
+        challenge_res.headers = {}
 
         if req.waitInSeconds and req.waitInSeconds > 0:
             logging.info("Waiting " + str(req.waitInSeconds) + " seconds before returning the response...")
-            time.sleep(req.waitInSeconds)
+            await asyncio.sleep(req.waitInSeconds)
 
-        challenge_res.response = driver.page_source
+        challenge_res.response = await tab.get_content()
 
     if req.returnScreenshot:
-        challenge_res.screenshot = driver.get_screenshot_as_base64()
+        try:
+            challenge_res.screenshot = await tab.send(cdp_page.capture_screenshot())
+        except Exception as e:
+            logging.debug("Error taking screenshot: %s", str(e))
+            challenge_res.screenshot = None
 
     res.result = challenge_res
     return res
 
 
-def _post_request(req: V1RequestBase, driver: WebDriver):
+async def _post_request_async(req: V1RequestBase, tab):
     post_form = f'<form id="hackForm" action="{req.url}" method="POST">'
     query_string = req.postData if req.postData and req.postData[0] != '?' else req.postData[1:] if req.postData else ''
     pairs = query_string.split('&')
     for pair in pairs:
         parts = pair.split('=', 1)
-        # noinspection PyBroadException
         try:
             name = unquote(parts[0])
         except Exception:
             name = parts[0]
         if name == 'submit':
             continue
-        # noinspection PyBroadException
         try:
             value = unquote(parts[1]) if len(parts) > 1 else ''
         except Exception:
             value = parts[1] if len(parts) > 1 else ''
-        # Protection of " character, for syntax
-        value=value.replace('"','&quot;')
+        value = value.replace('"', '&quot;')
         post_form += f'<input type="text" name="{escape(quote(name))}" value="{escape(quote(value))}"><br>'
     post_form += '</form>'
     html_content = f"""
@@ -516,4 +693,4 @@ def _post_request(req: V1RequestBase, driver: WebDriver):
             <script>document.getElementById('hackForm').submit();</script>
         </body>
         </html>"""
-    driver.get("data:text/html;charset=utf-8,{html_content}".format(html_content=html_content))
+    await tab.get("data:text/html;charset=utf-8,{html_content}".format(html_content=html_content))

@@ -10,6 +10,8 @@ services:
       - LOG_FILE=${LOG_FILE:-none}
       - LOG_HTML=${LOG_HTML:-false}
       - CAPTCHA_SOLVER=${CAPTCHA_SOLVER:-none}
+      - CAPTCHA_API_KEY=${CAPTCHA_API_KEY:-}
+      - COOKIE_CACHE_TTL=${COOKIE_CACHE_TTL:-1800}
       - TZ=Europe/London
     ports:
       - "${PORT:-8191}:8191"

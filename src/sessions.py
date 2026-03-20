@@ -4,15 +4,14 @@ from datetime import datetime, timedelta
 from typing import Optional, Tuple
 from uuid import uuid1
 
-from selenium.webdriver.chrome.webdriver import WebDriver
-
 import utils
 
 
 @dataclass
 class Session:
     session_id: str
-    driver: WebDriver
+    browser: object  # nodriver Browser
+    tab: object      # nodriver Tab
     created_at: datetime
 
     def lifetime(self) -> timedelta:
@@ -27,14 +26,14 @@ class SessionsStorage:
 
     def create(self, session_id: Optional[str] = None, proxy: Optional[dict] = None,
                force_new: Optional[bool] = False) -> Tuple[Session, bool]:
-        """create creates new instance of WebDriver if necessary,
+        """create creates new instance of browser if necessary,
         assign defined (or newly generated) session_id to the instance
         and returns the session object. If a new session has been created
         second argument is set to True.
 
         Note: The function is idempotent, so in case if session_id
-        already exists in the storage a new instance of WebDriver won't be created
-        and existing session will be returned. Second argument defines if 
+        already exists in the storage a new instance won't be created
+        and existing session will be returned. Second argument defines if
         new session has been created (True) or an existing one was used (False).
         """
         session_id = session_id or str(uuid1())
@@ -45,9 +44,9 @@ class SessionsStorage:
         if self.exists(session_id):
             return self.sessions[session_id], False
 
-        driver = utils.get_webdriver(proxy)
+        browser, tab = utils.run_async(utils.get_browser(proxy))
         created_at = datetime.now()
-        session = Session(session_id, driver, created_at)
+        session = Session(session_id, browser, tab, created_at)
 
         self.sessions[session_id] = session
 
@@ -57,7 +56,7 @@ class SessionsStorage:
         return session_id in self.sessions
 
     def destroy(self, session_id: str) -> bool:
-        """destroy closes the driver instance and removes session from the storage.
+        """destroy closes the browser instance and removes session from the storage.
         The function is noop if session_id doesn't exist.
         The function returns True if session was found and destroyed,
         and False if session_id wasn't found.
@@ -66,9 +65,7 @@ class SessionsStorage:
             return False
 
         session = self.sessions.pop(session_id)
-        if utils.PLATFORM_VERSION == "nt":
-            session.driver.close()
-        session.driver.quit()
+        utils.run_async(utils.close_browser(session.browser))
         return True
 
     def get(self, session_id: str, ttl: Optional[timedelta] = None) -> Tuple[Session, bool]:
