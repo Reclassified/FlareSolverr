@@ -21,13 +21,27 @@ COPY --from=builder /*.deb /
 # You can test Chromium running this command inside the container:
 #    xvfb-run -s "-screen 0 1600x1200x24" chromium --no-sandbox
 WORKDIR /app
+
+# TARGETARCH is provided automatically by Docker buildx (amd64 / arm64).
+ARG TARGETARCH
+
     # Install dummy packages
 RUN dpkg -i /libgl1-mesa-dri.deb \
     && dpkg -i /adwaita-icon-theme.deb \
     # Install dependencies (no chromium-driver needed, nodriver uses CDP directly)
     && apt-get update \
-    && apt-get install -y --no-install-recommends chromium chromium-common xvfb dumb-init \
-        procps curl vim xauth \
+    && apt-get install -y --no-install-recommends xvfb dumb-init \
+        procps curl vim xauth gnupg ca-certificates \
+    # Browser: real Google Chrome on amd64 for the freshest fingerprint;
+    # Debian chromium on arm64 (Google ships no official arm64 Chrome).
+    && if [ "$TARGETARCH" = "amd64" ]; then \
+         curl -fsSL https://dl.google.com/linux/linux_signing_key.pub | gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg \
+         && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" > /etc/apt/sources.list.d/google-chrome.list \
+         && apt-get update \
+         && apt-get install -y --no-install-recommends google-chrome-stable; \
+       else \
+         apt-get install -y --no-install-recommends chromium chromium-common; \
+       fi \
     # Remove temporary files and hardware decoding libraries
     && rm -rf /var/lib/apt/lists/* \
     && rm -f /usr/lib/x86_64-linux-gnu/libmfxhw* \
