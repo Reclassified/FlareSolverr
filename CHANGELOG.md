@@ -3,7 +3,7 @@
 This is a fork of the original [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr). Fork-specific changes are
 listed under "Fork" below; entries beneath it are the upstream history this fork is based on.
 
-## v3.5.1 (fork)
+## v3.5.2 (fork)
 
 * Replace the Selenium + undetected-chromedriver engine with [nodriver](https://github.com/ultrafunkamsterdam/nodriver)
   driving a real system Chrome directly over CDP, for a genuine browser TLS/JA3 fingerprint.
