@@ -1,7 +1,7 @@
 {
   "name": "flaresolverr",
-  "version": "3.4.6",
-  "description": "Proxy server to bypass Cloudflare protection",
+  "version": "3.5.0",
+  "description": "Proxy server to bypass Cloudflare protection (nodriver fork)",
   "author": "Diego Heras (ngosang / ngosang@hotmail.es)",
   "license": "MIT"
 }
