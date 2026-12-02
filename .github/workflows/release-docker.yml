@@ -6,6 +6,13 @@ on:
       - master
     tags:
       - "v*.*.*"
+  schedule:
+    # Weekly rebuild (Mondays 06:00 UTC) so `latest` keeps pulling the current
+    # Chrome + nodriver without a manual push — keeps the browser fingerprint
+    # fresh against Cloudflare instead of drifting stale between releases.
+    - cron: "0 6 * * 1"
+  # Allow a manual rebuild from the Actions tab.
+  workflow_dispatch: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

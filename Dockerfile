@@ -69,6 +69,11 @@ COPY package.json ../
 EXPOSE 8191
 EXPOSE 8192
 
+# Container healthcheck — the /health endpoint is cheap and trace-free.
+# start-period gives the browser time to launch on first boot.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
+    CMD curl -fsS "http://localhost:${PORT:-8191}/health" || exit 1
+
 # dumb-init avoids zombie chromium processes
 ENTRYPOINT ["/usr/bin/dumb-init", "--"]
 

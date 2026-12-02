@@ -15,6 +15,21 @@ FlareSolverr is a proxy server to bypass Cloudflare and DDoS-GUARD protection.
 >
 > It is not guaranteed to clear every challenge — Cloudflare is a moving target and this is maintained as time allows. Issues and PRs welcome.
 
+### This fork vs. upstream FlareSolverr
+
+| | This fork | upstream FlareSolverr |
+| --- | --- | --- |
+| Browser engine | nodriver, real system Chrome over CDP | Selenium + undetected-chromedriver |
+| TLS / JA3 fingerprint | genuine current Chrome | patched driver (increasingly flagged) |
+| Clearance-cookie cache | yes, paired with its User-Agent (`COOKIE_CACHE_TTL`) | no |
+| CAPTCHA-solver fallback | `capsolver`, `twocaptcha` (optional) | present but non-functional |
+| `/v1` API | unchanged (drop-in) | unchanged |
+| Maintained | yes | no |
+
+**Tested against (live, cleared):** `1337x.to`, `ext.to`, `scrapingcourse.com/cloudflare-challenge`, `nopecha.com/demo/cloudflare` — each solved a real Cloudflare challenge on a cold request; cached hits after that return in ~0s. Images are multi-arch (real Google Chrome on `amd64`, Chromium on `arm64`).
+
+**Other maintained alternatives:** if this fork doesn't fit, [Byparr](https://github.com/ThePhaseless/Byparr) and [Trawl](https://github.com/germondai/trawl) are other actively-maintained FlareSolverr-compatible proxies (both Camoufox-based). Trawl also covers Akamai, Imperva and DDoS-Guard.
+
 ## How it works
 
 FlareSolverr starts a proxy server, and it waits for user requests in an idle state using few resources.
