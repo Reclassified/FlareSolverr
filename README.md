@@ -36,19 +36,18 @@ soon as you are done using them.
 It is recommended to install using a Docker container because the project depends on an external browser that is
 already included within the image.
 
-Docker images are available in:
+Docker images are published to the GitHub Container Registry:
 
-- GitHub Registry => https://github.com/orgs/FlareSolverr/packages/container/package/flaresolverr
-- DockerHub => https://hub.docker.com/r/flaresolverr/flaresolverr
+- GitHub Registry => https://github.com/Reclassified/FlareSolverr/pkgs/container/flaresolverr
+
+This fork does not publish to Docker Hub.
 
 Supported architectures are:
 
-| Architecture | Tag          |
-| ------------ | ------------ |
-| x86          | linux/386    |
-| x86-64       | linux/amd64  |
-| ARM32        | linux/arm/v7 |
-| ARM64        | linux/arm64  |
+| Architecture | Tag            |
+| ------------ | -------------- |
+| x86-64       | linux/amd64    |
+| ARM64        | linux/arm64/v8 |
 
 We provide a `docker-compose.yml` configuration file. Clone this repository and execute
 `docker-compose up -d` _(Compose V1)_ or `docker compose up -d` _(Compose V2)_ to start
@@ -64,13 +63,13 @@ docker run -d \
   -p 8191:8191 \
   -e LOG_LEVEL=info \
   --restart unless-stopped \
-  ghcr.io/flaresolverr/flaresolverr:latest
+  ghcr.io/reclassified/flaresolverr:latest
 ```
 
 **Command Prompt or Powershell**
 
 ```cmd
-docker run -d --name=flaresolverr -p 8191:8191 -e LOG_LEVEL=info --restart unless-stopped ghcr.io/flaresolverr/flaresolverr:latest
+docker run -d --name=flaresolverr -p 8191:8191 -e LOG_LEVEL=info --restart unless-stopped ghcr.io/reclassified/flaresolverr:latest
 ```
 
 If your host OS is Debian, make sure `libseccomp2` version is 2.5.x. You can check the version with `sudo apt-cache policy libseccomp2`
@@ -84,7 +83,7 @@ Remember to restart the Docker daemon and the container after the update.
 
 This is the recommended way for Windows users.
 
-- Download the [FlareSolverr executable](https://github.com/FlareSolverr/FlareSolverr/releases) from the release's page. It is available for Windows x64 and Linux x64.
+- Download the [FlareSolverr executable](https://github.com/Reclassified/FlareSolverr/releases) from the release's page. It is available for Windows x64 and Linux x64.
 - Execute FlareSolverr binary. In the environment variables section you can find how to change the configuration.
 
 ### From source code
