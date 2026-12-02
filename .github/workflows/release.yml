@@ -26,9 +26,8 @@ jobs:
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
+          token: ${{ secrets.GH_PAT }}
           body: ${{ steps.github_changelog.outputs.changelog }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GH_PAT }}
 
   build-package:
     name: Build binaries
@@ -58,6 +57,5 @@ jobs:
       - name: Upload release artifacts
         uses: softprops/action-gh-release@v2
         with:
+          token: ${{ secrets.GH_PAT }}
           files: ./dist/flaresolverr_*
-        env:
-          GITHUB_TOKEN: ${{ secrets.GH_PAT }}
