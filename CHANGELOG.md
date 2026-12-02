@@ -3,6 +3,13 @@
 This is a fork of the original [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr). Fork-specific changes are
 listed under "Fork" below; entries beneath it are the upstream history this fork is based on.
 
+## v3.6.0 (fork)
+
+* Use real Google Chrome on `amd64` images (Chromium on `arm64`) for the freshest browser fingerprint.
+* Add a Docker `HEALTHCHECK` on the `/health` endpoint so orchestrators know when the browser is ready.
+* Rebuild the `latest` image weekly (and on demand) so Chrome and nodriver stay current without a manual push.
+* Raise the nodriver floor and document the engine; tested clearing live Cloudflare challenges on real indexers.
+
 ## v3.5.2 (fork)
 
 * Replace the Selenium + undetected-chromedriver engine with [nodriver](https://github.com/ultrafunkamsterdam/nodriver)
