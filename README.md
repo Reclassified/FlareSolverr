@@ -1,24 +1,27 @@
-# FlareSolverr
+# FlareSolverr (nodriver fork)
 
-[![Latest release](https://img.shields.io/github/v/release/FlareSolverr/FlareSolverr)](https://github.com/FlareSolverr/FlareSolverr/releases)
-[![Docker Pulls](https://img.shields.io/docker/pulls/flaresolverr/flaresolverr)](https://hub.docker.com/r/flaresolverr/flaresolverr)
-[![Docker Stars](https://img.shields.io/docker/stars/flaresolverr/flaresolverr)](https://hub.docker.com/r/flaresolverr/flaresolverr)
-[![GitHub issues](https://img.shields.io/github/issues/FlareSolverr/FlareSolverr)](https://github.com/FlareSolverr/FlareSolverr/issues)
-[![GitHub pull requests](https://img.shields.io/github/issues-pr/FlareSolverr/FlareSolverr)](https://github.com/FlareSolverr/FlareSolverr/pulls)
-[![GitHub Repo stars](https://img.shields.io/github/stars/FlareSolverr/FlareSolverr)](https://github.com/FlareSolverr/FlareSolverr)
-
-[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/ngosang)
+[![GitHub Repo stars](https://img.shields.io/github/stars/Reclassified/FlareSolverr)](https://github.com/Reclassified/FlareSolverr)
+[![GitHub issues](https://img.shields.io/github/issues/Reclassified/FlareSolverr)](https://github.com/Reclassified/FlareSolverr/issues)
+[![GitHub pull requests](https://img.shields.io/github/issues-pr/Reclassified/FlareSolverr)](https://github.com/Reclassified/FlareSolverr/pulls)
 
 FlareSolverr is a proxy server to bypass Cloudflare and DDoS-GUARD protection.
+
+> **This is a maintained fork of the original [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) by ngosang**, which is no longer actively maintained. The original drives Chrome through Selenium + undetected-chromedriver, an approach modern Cloudflare increasingly detects. This fork replaces that engine with [**nodriver**](https://github.com/ultrafunkamsterdam/nodriver) driving a real system Chrome directly over CDP, and adds a cookie cache and pluggable CAPTCHA-solver fallback. The HTTP API is unchanged, so it stays a drop-in replacement for Prowlarr, Jackett and the rest of the \*arr stack.
+>
+> **What's different from upstream:**
+> - **nodriver over CDP** instead of Selenium/undetected-chromedriver — uses a real Chrome binary, so its TLS/JA3 fingerprint matches a genuine browser rather than a patched driver.
+> - **Cookie cache** (`COOKIE_CACHE_TTL`) that stores each domain's clearance cookies *together with the matching User-Agent*, so cached requests skip the browser entirely without tripping a UA/cookie mismatch.
+> - **Working CAPTCHA-solver adapters** (`capsolver`, `twocaptcha`) as an optional paid fallback for Turnstile / Managed Challenges the browser path can't clear on its own.
+>
+> It is not guaranteed to clear every challenge — Cloudflare is a moving target and this is maintained as time allows. Issues and PRs welcome.
 
 ## How it works
 
 FlareSolverr starts a proxy server, and it waits for user requests in an idle state using few resources.
-When some request arrives, it uses [Selenium](https://www.selenium.dev) with the
-[undetected-chromedriver](https://github.com/ultrafunkamsterdam/undetected-chromedriver)
-to create a web browser (Chrome). It opens the URL with user parameters and waits until the Cloudflare challenge
-is solved (or timeout). The HTML code and the cookies are sent back to the user, and those cookies can be used to
-bypass Cloudflare using other HTTP clients.
+When some request arrives, it uses [nodriver](https://github.com/ultrafunkamsterdam/nodriver) to drive a real
+Chrome/Chromium browser directly over the Chrome DevTools Protocol (CDP). It opens the URL with user parameters and
+waits until the Cloudflare challenge is solved (or timeout). The HTML code and the cookies are sent back to the user,
+and those cookies can be used to bypass Cloudflare using other HTTP clients.
 
 **NOTE**: Web browsers consume a lot of memory. If you are running FlareSolverr on a machine with few RAM, do not make
 many requests at once. With each request a new browser is launched.
@@ -285,7 +288,10 @@ This works like `request.get`, with the addition of the postData parameter. Note
 | PROXY_URL          | none                   | URL for proxy. Will be overwritten by `request` or `sessions` proxy, if used. Example: `http://127.0.0.1:8080`.                          |
 | PROXY_USERNAME     | none                   | Username for proxy. Will be overwritten by `request` or `sessions` proxy, if used. Example: `testuser`.                                  |
 | PROXY_PASSWORD     | none                   | Password for proxy. Will be overwritten by `request` or `sessions` proxy, if used. Example: `testpass`.                                  |
-| CAPTCHA_SOLVER     | none                   | Captcha solving method. It is used when a captcha is encountered. See the Captcha Solvers section.                                       |
+| CAPTCHA_SOLVER     | none                   | Captcha solving method. It is used when a captcha is encountered. One of `none`, `capsolver`, `twocaptcha`. See the Captcha Solvers section. |
+| CAPTCHA_API_KEY    | none                   | API key for the selected `CAPTCHA_SOLVER`. Read from the environment only — do not commit it.                                            |
+| COOKIE_CACHE_TTL   | 1800                   | Seconds to reuse a domain's clearance cookies (with their matching User-Agent) before re-solving. Set `0` to disable the cache.          |
+| SOLVE_WAIT         | none                   | Extra seconds to wait after a challenge clears before returning, for sites that load the real page a beat later.                         |
 | TZ                 | UTC                    | Timezone used in the logs and the web browser. Example: `TZ=Europe/London`.                                                              |
 | LANG               | none                   | Language used in the web browser. Example: `LANG=en_GB`.                                                                                 |
 | HEADLESS           | true                   | Only for debugging. To run the web browser in headless mode or visible.                                                                  |
@@ -331,15 +337,22 @@ flaresolverr_request_duration_created{domain="nowsecure.nl"} 1.6901416571570296e
 
 ## Captcha Solvers
 
-> **Warning**
-> At this time none of the captcha solvers work. You can check the status in the open issues. Any help is welcome.
+Sometimes Cloudflare does not only give mathematical computations and browser tests — it also presents a Turnstile
+captcha. The browser path clears many of these on its own, but for the harder Managed Challenge variants you can wire
+in an external solving service as a paid fallback.
 
-Sometimes CloudFlare not only gives mathematical computations and browser tests, sometimes they also require the user to
-solve a captcha.
-If this is the case, FlareSolverr will return the error `Captcha detected but no automatic solver is configured.`
+Set `CAPTCHA_SOLVER` to one of the adapters in `src/captcha_solvers/` and provide `CAPTCHA_API_KEY`:
 
-FlareSolverr can be customized to solve the CAPTCHA automatically by setting the environment variable `CAPTCHA_SOLVER`
-to the file name of one of the adapters inside the `/captcha` directory.
+| `CAPTCHA_SOLVER` | Service                                        |
+| ---------------- | ---------------------------------------------- |
+| `none` (default) | No external solver; browser path only.         |
+| `capsolver`      | [CapSolver](https://www.capsolver.com)         |
+| `twocaptcha`     | [2Captcha](https://2captcha.com)               |
+
+> **Note**
+> External solvers are optional and cost money per solve. Most \*arr-stack indexers only present JavaScript/Turnstile
+> challenges the browser path handles for free, so you usually do not need one. Your `CAPTCHA_API_KEY` is read from the
+> environment only — never commit it.
 
 ## Related projects
 

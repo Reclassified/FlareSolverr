@@ -1,5 +1,18 @@
 # Changelog
 
+This is a fork of the original [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr). Fork-specific changes are
+listed under "Fork" below; entries beneath it are the upstream history this fork is based on.
+
+## Fork
+
+* Replace the Selenium + undetected-chromedriver engine with [nodriver](https://github.com/ultrafunkamsterdam/nodriver)
+  driving a real system Chrome directly over CDP, for a genuine browser TLS/JA3 fingerprint.
+* Add a per-domain cookie cache (`COOKIE_CACHE_TTL`) that stores clearance cookies together with their matching
+  User-Agent, so cached requests skip launching a browser.
+* Add working CAPTCHA-solver adapters (`capsolver`, `twocaptcha`) selectable via `CAPTCHA_SOLVER` + `CAPTCHA_API_KEY`.
+* Add `SOLVE_WAIT` to wait an extra moment after a challenge clears before returning.
+* Publish Docker images to `ghcr.io/reclassified/flaresolverr`.
+
 ## v3.4.6 (2025/11/29)
 * Add disable image, css, fonts option with CDP. Thanks @Ananto30
 
