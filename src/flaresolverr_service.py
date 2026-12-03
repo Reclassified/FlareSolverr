@@ -62,12 +62,21 @@ TURNSTILE_SELECTORS = [
 SHORT_TIMEOUT = 1
 SESSIONS_STORAGE = SessionsStorage()
 SOLVE_WAIT = int(os.environ.get('SOLVE_WAIT', '0'))
+# Exit the solve loop this many seconds before the hard maxTimeout, so we can
+# raise a *classified* failure reason instead of an opaque "Timeout after Ns".
+CHALLENGE_SOLVE_MARGIN = 3
+
+# Challenge types (for logging + failure classification, not for the break logic).
+CHALLENGE_TYPE_JS = 'js'
+CHALLENGE_TYPE_TURNSTILE = 'turnstile'
+CHALLENGE_TYPE_DDOS_GUARD = 'ddos_guard'
 
 # Cookie cache
 cookie_cache = {}  # { domain: { cookies, timestamp, user_agent } }
 CACHE_TTL = int(os.environ.get('COOKIE_CACHE_TTL', '1800'))  # 30 min default
 
 # Lightweight in-memory metrics for the /stats dashboard (reset on restart).
+_MAX_RECENT_FAILURES = 25
 _metrics = {
     'started_at': time.time(),
     'requests': 0,
@@ -75,20 +84,57 @@ _metrics = {
     'solved': 0,
     'no_challenge': 0,
     'failed': 0,
+    'failure_reasons': {},   # reason tag -> count
+    'recent_failures': [],   # newest first: {time, url, reason, message}
+}
+
+# Human-readable labels for the failure reason tags emitted by the solve loop.
+FAILURE_REASON_LABELS = {
+    'ip_banned': 'IP banned / blocked by Cloudflare',
+    'captcha_required': 'Interactive Turnstile, no solver configured',
+    'turnstile_unsolved': 'Turnstile not solved in time',
+    'ddos_guard': 'DDoS-Guard not cleared',
+    'js_timeout': 'JS challenge did not clear (IP/fingerprint?)',
+    'timeout': 'Timed out',
+    'error': 'Error',
 }
 
 
-def record_outcome(res) -> None:
+def _extract_failure_reason(message: str) -> str:
+    """Pull the [tag] a failed solve embeds in its message; fall back by keyword."""
+    import re
+    m = re.search(r'\[(\w+)\]', message or '')
+    if m and m.group(1) in FAILURE_REASON_LABELS:
+        return m.group(1)
+    low = (message or '').lower()
+    if 'timeout' in low:
+        return 'timeout'
+    if 'banned' in low or 'blocked' in low:
+        return 'ip_banned'
+    return 'error'
+
+
+def record_outcome(res, url: str = None) -> None:
     """Classify a /v1 response for the stats dashboard. Never raises."""
     try:
         _metrics['requests'] += 1
         status = getattr(res, 'status', None)
-        message = (getattr(res, 'message', '') or '').lower()
+        message = (getattr(res, 'message', '') or '')
+        low = message.lower()
         if status != STATUS_OK:
             _metrics['failed'] += 1
-        elif '(cached)' in message:
+            reason = _extract_failure_reason(message)
+            _metrics['failure_reasons'][reason] = _metrics['failure_reasons'].get(reason, 0) + 1
+            _metrics['recent_failures'].insert(0, {
+                'time': int(time.time()),
+                'url': url or '',
+                'reason': reason,
+                'message': message[:200],
+            })
+            del _metrics['recent_failures'][_MAX_RECENT_FAILURES:]
+        elif '(cached)' in low:
             _metrics['cache_hits'] += 1
-        elif 'solved' in message:
+        elif 'solved' in low:
             _metrics['solved'] += 1
         else:
             _metrics['no_challenge'] += 1
@@ -110,6 +156,8 @@ def get_stats() -> dict:
         'solved': _metrics['solved'],
         'no_challenge': _metrics['no_challenge'],
         'failed': _metrics['failed'],
+        'failure_reasons': dict(_metrics['failure_reasons']),
+        'recent_failures': list(_metrics['recent_failures'][:15]),
     }
 
 _captcha_solver = None
@@ -492,6 +540,37 @@ async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab):
     return turnstile_token
 
 
+async def _classify_challenge(tab, page_title) -> str:
+    """Best-effort label for the challenge currently on the page (diagnostics only,
+    never used for the solved/not-solved decision)."""
+    if page_title and page_title.strip().lower() == 'ddos-guard':
+        return CHALLENGE_TYPE_DDOS_GUARD
+    # A blocking Turnstile widget (iframe / wrapper) — not the response input,
+    # which lingers after a solve.
+    for selector in ('iframe[src*="challenges.cloudflare.com"]', '#turnstile-wrapper', '.cf-turnstile'):
+        try:
+            if await tab.query_selector(selector):
+                return CHALLENGE_TYPE_TURNSTILE
+        except Exception:
+            continue
+    return CHALLENGE_TYPE_JS
+
+
+def _raise_unsolved(challenge_type: str, has_solver: bool):
+    """Raise a tagged, human-readable exception describing why a solve timed out.
+    The [tag] is parsed back out for the /stats failure breakdown."""
+    if challenge_type == CHALLENGE_TYPE_TURNSTILE:
+        if has_solver:
+            raise Exception("[turnstile_unsolved] Turnstile/managed challenge was not solved "
+                            "within the time budget (the configured CAPTCHA solver did not return a token).")
+        raise Exception("[captcha_required] Interactive Turnstile challenge is present and no CAPTCHA "
+                        "solver is configured. Set CAPTCHA_SOLVER and CAPTCHA_API_KEY to handle this tier.")
+    if challenge_type == CHALLENGE_TYPE_DDOS_GUARD:
+        raise Exception("[ddos_guard] DDoS-Guard challenge did not clear within the time budget.")
+    raise Exception("[js_timeout] Cloudflare JS challenge did not clear within the time budget "
+                    "(commonly IP reputation or a browser-fingerprint mismatch, not necessarily a bug).")
+
+
 async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> ChallengeResolutionT:
     res = ChallengeResolutionT({})
     res.status = STATUS_OK
@@ -561,7 +640,7 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
     # Find access denied titles
     for title in ACCESS_DENIED_TITLES:
         if page_title and page_title.startswith(title):
-            raise Exception('Cloudflare has blocked this request. '
+            raise Exception('[ip_banned] Cloudflare has blocked this request. '
                             'Probably your IP is banned for this site, check in your web browser.')
     # Find access denied selectors
     for selector in ACCESS_DENIED_SELECTORS:
@@ -596,9 +675,22 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
 
     attempt = 0
     if challenge_found:
+        solver = _get_captcha_solver()
+        has_solver = solver.__class__.__name__ != 'NoOpSolver'
+        challenge_type = await _classify_challenge(tab, page_title)
+        logging.info("Challenge type: %s", challenge_type)
+        # Exit with a classified reason a few seconds before the hard maxTimeout,
+        # so failures report *why* instead of an opaque "Timeout after Ns".
+        deadline = time.time() + (int(req.maxTimeout) / 1000) - CHALLENGE_SOLVE_MARGIN
         while True:
             attempt += 1
-            logging.debug("Waiting for challenge to be solved (attempt %d)...", attempt)
+
+            # Timed out without clearing -> raise a specific, tagged reason
+            if time.time() >= deadline:
+                final_type = await _classify_challenge(tab, await tab.evaluate("document.title"))
+                _raise_unsolved(final_type, has_solver)
+
+            logging.debug("Waiting for challenge to be solved (attempt %d, type=%s)...", attempt, challenge_type)
 
             await asyncio.sleep(SHORT_TIMEOUT)
 
@@ -629,25 +721,23 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
             await click_verify_async(tab)
 
             # Check for Turnstile and try API solve
-            if attempt % 3 == 0:
-                solver = _get_captcha_solver()
-                if solver.__class__.__name__ != 'NoOpSolver':
-                    try:
-                        sitekey = await tab.evaluate(
-                            "document.querySelector('.cf-turnstile')?.getAttribute('data-sitekey') || "
-                            "document.querySelector('[data-sitekey]')?.getAttribute('data-sitekey') || ''"
-                        )
-                        if sitekey:
-                            token = await solver.solve_turnstile(sitekey, req.url)
-                            if token:
-                                await tab.evaluate(
-                                    f"document.querySelector(\"input[name='cf-turnstile-response']\").value = '{token}'"
-                                )
-                                await tab.evaluate("document.querySelector('form')?.submit()")
-                                await asyncio.sleep(2)
-                                turnstile_token = token
-                    except Exception:
-                        pass
+            if attempt % 3 == 0 and has_solver:
+                try:
+                    sitekey = await tab.evaluate(
+                        "document.querySelector('.cf-turnstile')?.getAttribute('data-sitekey') || "
+                        "document.querySelector('[data-sitekey]')?.getAttribute('data-sitekey') || ''"
+                    )
+                    if sitekey:
+                        token = await solver.solve_turnstile(sitekey, req.url)
+                        if token:
+                            await tab.evaluate(
+                                f"document.querySelector(\"input[name='cf-turnstile-response']\").value = '{token}'"
+                            )
+                            await tab.evaluate("document.querySelector('form')?.submit()")
+                            await asyncio.sleep(2)
+                            turnstile_token = token
+                except Exception:
+                    pass
 
         # Wait for redirect
         logging.debug("Waiting for redirect")
@@ -658,7 +748,7 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
             logging.debug("Post-solve wait: %d seconds", SOLVE_WAIT)
             await asyncio.sleep(SOLVE_WAIT)
 
-        logging.info("Challenge solved!")
+        logging.info("Challenge solved! (type=%s)", challenge_type)
         res.message = "Challenge solved!"
     else:
         logging.info("Challenge not detected!")

@@ -63,7 +63,7 @@ def controller_v1():
         data['proxy'] = {"url": env_proxy_url, "username": env_proxy_username, "password": env_proxy_password}
     req = V1RequestBase(data)
     res = flaresolverr_service.controller_v1_endpoint(req)
-    flaresolverr_service.record_outcome(res)
+    flaresolverr_service.record_outcome(res, data.get('url'))
     if res.__error_500__:
         response.status = 500
     return utils.object_to_dict(res)
@@ -90,6 +90,50 @@ def stats():
         return (f'<div class="card"><div class="v">{escape(str(value))}</div>'
                 f'<div class="l">{escape(label)}</div></div>')
 
+    # ---- failures section (makes issues easy to spot) ----
+    import time as _t
+    from urllib.parse import urlparse
+    labels = flaresolverr_service.FAILURE_REASON_LABELS
+
+    def _ago(ts):
+        d = max(0, int(_t.time()) - ts)
+        if d < 60:
+            return f"{d}s ago"
+        if d < 3600:
+            return f"{d // 60}m ago"
+        if d < 86400:
+            return f"{d // 3600}h ago"
+        return f"{d // 86400}d ago"
+
+    def _dom(u):
+        try:
+            return urlparse(u).netloc or u or "—"
+        except Exception:
+            return u or "—"
+
+    reasons = sorted(s['failure_reasons'].items(), key=lambda kv: -kv[1])
+    reason_rows = "".join(
+        f'<div><span>{escape(labels.get(r, r))}</span><span><code>{c}</code></span></div>'
+        for r, c in reasons
+    ) or '<div><span>No failures recorded</span><span><code>0</code></span></div>'
+
+    fail_rows = "".join(
+        f'<tr><td>{escape(_ago(f["time"]))}</td><td>{escape(_dom(f["url"]))}</td>'
+        f'<td><span class="tag">{escape(f["reason"])}</span></td>'
+        f'<td class="msg">{escape(f["message"])}</td></tr>'
+        for f in s['recent_failures']
+    )
+    recent_html = (
+        '<table><thead><tr><th>when</th><th>domain</th><th>reason</th><th>message</th></tr></thead>'
+        f'<tbody>{fail_rows}</tbody></table>'
+    ) if fail_rows else '<div class="empty">No recent failures &#127881;</div>'
+
+    failures_html = (
+        '<h2>Failures</h2>'
+        f'<div class="meta">{reason_rows}</div>'
+        f'<div class="recent">{recent_html}</div>'
+    )
+
     response.content_type = 'text/html; charset=utf-8'
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -110,6 +154,19 @@ h1{{font-size:20px;margin:0 0 4px;display:flex;align-items:center;gap:10px}}
 .meta span:first-child{{color:#8b93a1}}
 code{{color:#8affa0}}
 a{{color:#5aa9ff}}
+h2{{font-size:15px;text-transform:uppercase;letter-spacing:.04em;color:#8b93a1;
+margin:34px 0 12px}}
+.recent{{margin-top:14px;background:#171a21;border:1px solid #232733;border-radius:12px;
+overflow:hidden}}
+table{{width:100%;border-collapse:collapse;font-size:13px}}
+th{{text-align:left;color:#8b93a1;font-weight:600;font-size:11px;text-transform:uppercase;
+letter-spacing:.04em;padding:12px 16px;border-bottom:1px solid #232733}}
+td{{padding:10px 16px;border-bottom:1px solid #232733;vertical-align:top}}
+tr:last-child td{{border-bottom:0}}
+td.msg{{color:#8b93a1;max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+.tag{{display:inline-block;background:#2a1d1f;color:#ff8a8a;border:1px solid #4a2a2e;
+border-radius:6px;padding:2px 8px;font-size:11px;font-family:ui-monospace,monospace}}
+.empty{{padding:22px 16px;color:#8b93a1;text-align:center}}
 </style></head><body><div class="wrap">
 <h1>FlareSolverr <span style="color:#8affa0">nodriver fork</span></h1>
 <div class="sub">in-memory stats since last restart · <a href="/stats?format=json">json</a></div>
@@ -128,6 +185,7 @@ a{{color:#5aa9ff}}
 <div><span>nodriver</span><span><code>{escape(s['nodriver_version'])}</code></span></div>
 <div><span>FlareSolverr</span><span><code>{escape(s['flaresolverr_version'])}</code></span></div>
 </div>
+{failures_html}
 </div></body></html>"""
 
 
