@@ -572,6 +572,7 @@ def _raise_unsolved(challenge_type: str, has_solver: bool):
 
 
 async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> ChallengeResolutionT:
+    request_start = time.time()
     res = ChallengeResolutionT({})
     res.status = STATUS_OK
     res.message = ""
@@ -681,7 +682,9 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         logging.info("Challenge type: %s", challenge_type)
         # Exit with a classified reason a few seconds before the hard maxTimeout,
         # so failures report *why* instead of an opaque "Timeout after Ns".
-        deadline = time.time() + (int(req.maxTimeout) / 1000) - CHALLENGE_SOLVE_MARGIN
+        # Anchored to the request start (not the loop start) so it always lands
+        # before the outer wait_for(maxTimeout), regardless of navigation time.
+        deadline = request_start + (int(req.maxTimeout) / 1000) - CHALLENGE_SOLVE_MARGIN
         while True:
             attempt += 1
 
