@@ -67,6 +67,51 @@ SOLVE_WAIT = int(os.environ.get('SOLVE_WAIT', '0'))
 cookie_cache = {}  # { domain: { cookies, timestamp, user_agent } }
 CACHE_TTL = int(os.environ.get('COOKIE_CACHE_TTL', '1800'))  # 30 min default
 
+# Lightweight in-memory metrics for the /stats dashboard (reset on restart).
+_metrics = {
+    'started_at': time.time(),
+    'requests': 0,
+    'cache_hits': 0,
+    'solved': 0,
+    'no_challenge': 0,
+    'failed': 0,
+}
+
+
+def record_outcome(res) -> None:
+    """Classify a /v1 response for the stats dashboard. Never raises."""
+    try:
+        _metrics['requests'] += 1
+        status = getattr(res, 'status', None)
+        message = (getattr(res, 'message', '') or '').lower()
+        if status != STATUS_OK:
+            _metrics['failed'] += 1
+        elif '(cached)' in message:
+            _metrics['cache_hits'] += 1
+        elif 'solved' in message:
+            _metrics['solved'] += 1
+        else:
+            _metrics['no_challenge'] += 1
+    except Exception:
+        pass
+
+
+def get_stats() -> dict:
+    """Snapshot of metrics + versions for the dashboard."""
+    return {
+        'flaresolverr_version': utils.get_flaresolverr_version(),
+        'chrome_version': utils.get_chrome_version(),
+        'nodriver_version': utils.get_nodriver_version(),
+        'uptime_seconds': int(time.time() - _metrics['started_at']),
+        'cache_size': len(cookie_cache),
+        'cache_ttl_seconds': CACHE_TTL,
+        'requests': _metrics['requests'],
+        'cache_hits': _metrics['cache_hits'],
+        'solved': _metrics['solved'],
+        'no_challenge': _metrics['no_challenge'],
+        'failed': _metrics['failed'],
+    }
+
 _captcha_solver = None
 
 

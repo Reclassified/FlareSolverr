@@ -51,6 +51,38 @@ def get_config_disable_media() -> bool:
     return os.environ.get('DISABLE_MEDIA', 'false').lower() == 'true'
 
 
+CHROME_VERSION = None
+NODRIVER_VERSION = None
+
+
+def get_chrome_version() -> str:
+    """Return the version string of the Chrome/Chromium that will be launched (cached)."""
+    global CHROME_VERSION
+    if CHROME_VERSION is not None:
+        return CHROME_VERSION
+    import subprocess
+    try:
+        exe = get_chrome_exe_path()
+        out = subprocess.check_output([exe, '--version'], stderr=subprocess.STDOUT, timeout=10)
+        CHROME_VERSION = out.decode(errors='replace').strip()
+    except Exception:
+        CHROME_VERSION = 'unknown'
+    return CHROME_VERSION
+
+
+def get_nodriver_version() -> str:
+    """Return the installed nodriver package version (cached)."""
+    global NODRIVER_VERSION
+    if NODRIVER_VERSION is not None:
+        return NODRIVER_VERSION
+    try:
+        import importlib.metadata
+        NODRIVER_VERSION = importlib.metadata.version('nodriver')
+    except Exception:
+        NODRIVER_VERSION = 'unknown'
+    return NODRIVER_VERSION
+
+
 def get_flaresolverr_version() -> str:
     global FLARESOLVERR_VERSION
     if FLARESOLVERR_VERSION is not None:

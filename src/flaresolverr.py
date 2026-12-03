@@ -63,9 +63,72 @@ def controller_v1():
         data['proxy'] = {"url": env_proxy_url, "username": env_proxy_username, "password": env_proxy_password}
     req = V1RequestBase(data)
     res = flaresolverr_service.controller_v1_endpoint(req)
+    flaresolverr_service.record_outcome(res)
     if res.__error_500__:
         response.status = 500
     return utils.object_to_dict(res)
+
+
+@app.route('/stats')
+def stats():
+    """
+    Lightweight HTML dashboard (or JSON with ?format=json): request counts,
+    cache size, uptime, and the running Chrome / nodriver versions.
+    """
+    from html import escape
+    s = flaresolverr_service.get_stats()
+    if request.query.get('format') == 'json':
+        response.content_type = 'application/json'
+        return json.dumps(s)
+
+    up = s['uptime_seconds']
+    uptime = f"{up // 86400}d {up % 86400 // 3600}h {up % 3600 // 60}m"
+    total = max(s['requests'], 1)
+    hit_rate = round(100 * s['cache_hits'] / total, 1)
+
+    def card(label, value):
+        return (f'<div class="card"><div class="v">{escape(str(value))}</div>'
+                f'<div class="l">{escape(label)}</div></div>')
+
+    response.content_type = 'text/html; charset=utf-8'
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FlareSolverr stats</title><style>
+:root{{color-scheme:dark}}
+body{{margin:0;font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+background:#0f1115;color:#e6e8ec}}
+.wrap{{max-width:860px;margin:0 auto;padding:40px 20px}}
+h1{{font-size:20px;margin:0 0 4px;display:flex;align-items:center;gap:10px}}
+.sub{{color:#8b93a1;font-size:13px;margin-bottom:28px}}
+.grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:14px}}
+.card{{background:#171a21;border:1px solid #232733;border-radius:12px;padding:18px}}
+.card .v{{font-size:26px;font-weight:700}}
+.card .l{{color:#8b93a1;font-size:12px;text-transform:uppercase;letter-spacing:.04em;margin-top:4px}}
+.meta{{margin-top:26px;background:#171a21;border:1px solid #232733;border-radius:12px;padding:18px}}
+.meta div{{display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #232733}}
+.meta div:last-child{{border-bottom:0}}
+.meta span:first-child{{color:#8b93a1}}
+code{{color:#8affa0}}
+a{{color:#5aa9ff}}
+</style></head><body><div class="wrap">
+<h1>FlareSolverr <span style="color:#8affa0">nodriver fork</span></h1>
+<div class="sub">in-memory stats since last restart · <a href="/stats?format=json">json</a></div>
+<div class="grid">
+{card('Requests', s['requests'])}
+{card('Solved', s['solved'])}
+{card('Cache hits', s['cache_hits'])}
+{card('No challenge', s['no_challenge'])}
+{card('Failed', s['failed'])}
+{card('Cache hit rate', f"{hit_rate}%")}
+</div>
+<div class="meta">
+<div><span>Uptime</span><span><code>{escape(uptime)}</code></span></div>
+<div><span>Cached domains</span><span><code>{s['cache_size']}</code> (TTL {s['cache_ttl_seconds']}s)</span></div>
+<div><span>Chrome</span><span><code>{escape(s['chrome_version'])}</code></span></div>
+<div><span>nodriver</span><span><code>{escape(s['nodriver_version'])}</code></span></div>
+<div><span>FlareSolverr</span><span><code>{escape(s['flaresolverr_version'])}</code></span></div>
+</div>
+</div></body></html>"""
 
 
 if __name__ == "__main__":
