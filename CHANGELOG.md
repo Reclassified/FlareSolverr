@@ -3,6 +3,11 @@
 This is a fork of the original [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr). Fork-specific changes are
 listed under "Fork" below; entries beneath it are the upstream history this fork is based on.
 
+## v3.7.0 (fork)
+
+* Add a `GET /stats` dashboard (HTML, or JSON with `?format=json`): request counts, cache hit rate, uptime,
+  cached-domain count, and the running Chrome / nodriver / FlareSolverr versions. Does not touch the solve path.
+
 ## v3.6.0 (fork)
 
 * Use real Google Chrome on `amd64` images (Chromium on `arm64`) for the freshest browser fingerprint.
