@@ -181,6 +181,7 @@ border-radius:6px;padding:2px 8px;font-size:11px;font-family:ui-monospace,monosp
 <div class="meta">
 <div><span>Uptime</span><span><code>{escape(uptime)}</code></span></div>
 <div><span>Cached domains</span><span><code>{s['cache_size']}</code> (TTL {s['cache_ttl_seconds']}s)</span></div>
+<div><span>Concurrency</span><span><code>{s['active_solves']}</code> active / <code>{s['max_concurrent'] or '&#8734;'}</code> max · peak <code>{s['peak_concurrent']}</code></span></div>
 <div><span>Chrome</span><span><code>{escape(s['chrome_version'])}</code></span></div>
 <div><span>nodriver</span><span><code>{escape(s['nodriver_version'])}</code></span></div>
 <div><span>FlareSolverr</span><span><code>{escape(s['flaresolverr_version'])}</code></span></div>

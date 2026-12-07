@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import platform
+import threading
 import time
 from datetime import timedelta
 from html import escape
@@ -75,6 +76,16 @@ CHALLENGE_TYPE_DDOS_GUARD = 'ddos_guard'
 cookie_cache = {}  # { domain: { cookies, timestamp, user_agent } }
 CACHE_TTL = int(os.environ.get('COOKIE_CACHE_TTL', '1800'))  # 30 min default
 
+# Concurrency cap: how many real browser solves may run at once. Excess requests
+# wait (up to their own maxTimeout) for a free slot instead of all launching Chrome
+# and starving each other into timeouts. A solve uses ~3 cores + ~0.5 GB, so the
+# default is ~1 per 3 cores (min 1). Override with MAX_CONCURRENT_SOLVES; 0 disables
+# the cap (legacy unbounded behaviour). Cache hits never consume a slot.
+_cpu = os.cpu_count() or 3
+MAX_CONCURRENT_SOLVES = int(os.environ.get('MAX_CONCURRENT_SOLVES', str(max(1, _cpu // 3))))
+_solve_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_SOLVES) if MAX_CONCURRENT_SOLVES > 0 else None
+_concurrency_lock = threading.Lock()
+
 # Lightweight in-memory metrics for the /stats dashboard (reset on restart).
 _MAX_RECENT_FAILURES = 25
 _metrics = {
@@ -86,6 +97,8 @@ _metrics = {
     'failed': 0,
     'failure_reasons': {},   # reason tag -> count
     'recent_failures': [],   # newest first: {time, url, reason, message}
+    'active_solves': 0,      # browser solves running right now
+    'peak_concurrent': 0,    # high-water mark of concurrent solves
 }
 
 # Human-readable labels for the failure reason tags emitted by the solve loop.
@@ -95,6 +108,7 @@ FAILURE_REASON_LABELS = {
     'turnstile_unsolved': 'Turnstile not solved in time',
     'ddos_guard': 'DDoS-Guard not cleared',
     'js_timeout': 'JS challenge did not clear (IP/fingerprint?)',
+    'busy': 'Solver at capacity (no free slot)',
     'timeout': 'Timed out',
     'error': 'Error',
 }
@@ -151,6 +165,9 @@ def get_stats() -> dict:
         'uptime_seconds': int(time.time() - _metrics['started_at']),
         'cache_size': len(cookie_cache),
         'cache_ttl_seconds': CACHE_TTL,
+        'max_concurrent': MAX_CONCURRENT_SOLVES,
+        'active_solves': _metrics['active_solves'],
+        'peak_concurrent': _metrics['peak_concurrent'],
         'requests': _metrics['requests'],
         'cache_hits': _metrics['cache_hits'],
         'solved': _metrics['solved'],
@@ -390,6 +407,21 @@ def _cmd_sessions_destroy(req: V1RequestBase) -> V1ResponseBase:
 
 def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
     timeout = int(req.maxTimeout) / 1000
+
+    # Concurrency cap: wait up to the request's own budget for a free solve slot.
+    # This keeps a burst from launching N Chromes at once and starving them all
+    # into timeouts; excess requests queue, and only give up if no slot frees in time.
+    if _solve_semaphore is not None:
+        if not _solve_semaphore.acquire(timeout=max(1.0, timeout)):
+            raise Exception(
+                '[busy] Solver at capacity (MAX_CONCURRENT_SOLVES=%d); no free slot '
+                'within the request budget. Raise the cap or add CPU if this recurs.'
+                % MAX_CONCURRENT_SOLVES)
+    with _concurrency_lock:
+        _metrics['active_solves'] += 1
+        if _metrics['active_solves'] > _metrics['peak_concurrent']:
+            _metrics['peak_concurrent'] = _metrics['active_solves']
+
     browser, tab = None, None
     try:
         if req.session:
@@ -417,6 +449,10 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
         if not req.session and browser is not None:
             utils.run_async(utils.close_browser(browser))
             logging.debug('A used browser instance has been destroyed')
+        with _concurrency_lock:
+            _metrics['active_solves'] -= 1
+        if _solve_semaphore is not None:
+            _solve_semaphore.release()
 
 
 async def click_verify_async(tab, num_tabs: int = 1):
