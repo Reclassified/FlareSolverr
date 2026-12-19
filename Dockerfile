@@ -74,6 +74,9 @@ RUN pip install -r requirements.txt \
 ENV XDG_CACHE_HOME=/opt/cache
 RUN if [ "$TARGETARCH" = "amd64" ]; then \
       mkdir -p /opt/cache \
+      # Full Firefox runtime deps (incl. libavcodec for H.264/WebCodecs) so Camoufox
+      # reads as a stock Firefox rather than a crippled/hardened one.
+      && (python -m playwright install-deps firefox || (apt-get update && apt-get install -y --no-install-recommends libavcodec60)) \
       && python -m camoufox fetch \
       && (python -m fpgen fetch || true) \
       # The fpgen fingerprint model lands in root-owned site-packages. Hand both it
