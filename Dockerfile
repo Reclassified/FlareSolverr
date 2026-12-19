@@ -76,7 +76,11 @@ RUN if [ "$TARGETARCH" = "amd64" ]; then \
       mkdir -p /opt/cache \
       && python -m camoufox fetch \
       && (python -m fpgen fetch || true) \
-      && chown -R flaresolverr:flaresolverr /opt/cache; \
+      # The fpgen fingerprint model lands in root-owned site-packages. Hand both it
+      # and the browser cache to the runtime user so Camoufox can read (and decompress)
+      # the model at launch instead of trying — and failing — to re-download it.
+      && chmod -R a+rX /usr/local/lib/python3.13/site-packages/fpgen/data \
+      && chown -R flaresolverr:flaresolverr /usr/local/lib/python3.13/site-packages/fpgen/data /opt/cache; \
     fi
 
 USER flaresolverr
