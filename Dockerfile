@@ -66,17 +66,23 @@ RUN pip install -r requirements.txt \
     # Remove temporary files
     && rm -rf /root/.cache
 
+# Pre-fetch Camoufox's Firefox + the fpgen fingerprint model as ROOT (amd64 only),
+# so the model installs into the root-owned site-packages and the runtime user can
+# read it (a fetch run as the non-root user can't write there). The browser cache
+# goes to a shared dir XDG_CACHE_HOME points at, which both this fetch and the
+# runtime user then share; it's handed to flaresolverr so the browser is readable.
+ENV XDG_CACHE_HOME=/opt/cache
+RUN if [ "$TARGETARCH" = "amd64" ]; then \
+      mkdir -p /opt/cache \
+      && python -m camoufox fetch \
+      && (python -m fpgen fetch || true) \
+      && chown -R flaresolverr:flaresolverr /opt/cache; \
+    fi
+
 USER flaresolverr
 
 COPY src .
 COPY package.json ../
-
-# Pre-fetch Camoufox's Firefox (amd64 only) as the runtime user so the fallback is
-# ready on first request. Non-fatal: if the download fails, the fallback just stays
-# unavailable and Chrome keeps working as normal.
-RUN if [ "$TARGETARCH" = "amd64" ]; then \
-      python -m camoufox fetch || echo "camoufox fetch failed; fallback will be unavailable"; \
-    fi
 
 EXPOSE 8191
 EXPOSE 8192
