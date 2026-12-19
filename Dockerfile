@@ -62,7 +62,7 @@ COPY requirements.txt .
 RUN pip install -r requirements.txt \
     # Optional fallback engine (amd64 only): Camoufox = stealth Firefox via Playwright,
     # used only when CAMOUFOX_FALLBACK=true. Harmless to ship; unused when disabled.
-    && if [ "$TARGETARCH" = "amd64" ]; then pip install "camoufox[geoip]"; fi \
+    && if [ "$TARGETARCH" = "amd64" ]; then pip install "camoufox[geoip]" playwright-captcha; fi \
     # Remove temporary files
     && rm -rf /root/.cache
 

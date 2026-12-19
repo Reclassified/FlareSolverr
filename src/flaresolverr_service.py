@@ -95,9 +95,13 @@ _concurrency_lock = threading.Lock()
 CAMOUFOX_FALLBACK = os.environ.get('CAMOUFOX_FALLBACK', 'false').lower() in ('true', '1', 'yes')
 try:
     from camoufox.async_api import AsyncCamoufox as _AsyncCamoufox
+    from playwright_captcha import (ClickSolver as _ClickSolver,
+                                    CaptchaType as _CaptchaType,
+                                    FrameworkType as _FrameworkType)
     _CAMOUFOX_IMPORTABLE = True
 except Exception:
     _AsyncCamoufox = None
+    _ClickSolver = _CaptchaType = _FrameworkType = None
     _CAMOUFOX_IMPORTABLE = False
 
 
@@ -555,77 +559,6 @@ def _solve_with_camoufox(req: V1RequestBase, method: str) -> ChallengeResolution
         raise Exception('Error solving the challenge (Camoufox). ' + str(e).replace('\n', '\\n'))
 
 
-# --- Turnstile interaction for the Camoufox path -----------------------------
-# A Cloudflare interstitial won't clear passively; its checkbox has to be clicked.
-# We locate the widget via DOM locators (never page scripts, which reset the
-# challenge) and click through the container, leaving the closed shadow root alone.
-_CF_TURNSTILE_INPUT = 'input[name="cf-turnstile-response"]'
-_CF_WIDGET_DEPTHS = (1, 2, 3, 4)
-_CF_CHECKBOX_INSET = 25
-_CF_CLICK_COOLDOWN = 4.0      # seconds to wait after a successful click
-_CF_PROBE_INTERVAL = 0.5      # seconds between click attempts when none landed yet
-_CF_POLL_INTERVAL = 0.5       # seconds between "is it gone?" checks
-
-
-async def _cf_widget_box(page):
-    """Bounding box of the Turnstile widget container, or None."""
-    for depth in _CF_WIDGET_DEPTHS:
-        widget = page.locator(f"{_CF_TURNSTILE_INPUT} >> xpath=ancestor::div[{depth}]")
-        try:
-            if await widget.count() == 0:
-                continue
-            box = await widget.first.bounding_box(timeout=1000)
-            if box and box["width"] > 40 and 20 < box["height"] < 120:
-                return box
-        except Exception:
-            continue
-    return None
-
-
-async def _cf_checkbox_answered(page) -> bool:
-    """True once Turnstile has filled in its response token."""
-    try:
-        token = page.locator(_CF_TURNSTILE_INPUT)
-        if await token.count() > 0:
-            return bool(await token.first.input_value(timeout=1000))
-    except Exception:
-        pass
-    return False
-
-
-async def _cf_click_checkbox(page) -> bool:
-    """Humanized click through the widget container. Returns True if a box was found."""
-    box = await _cf_widget_box(page)
-    if not box:
-        return False
-    await page.mouse.move(box["x"] + _CF_CHECKBOX_INSET, box["y"] + box["height"] / 2)
-    await page.mouse.down()
-    await page.mouse.up()
-    return True
-
-
-async def _cf_challenge_gone(page) -> bool:
-    """True when the interstitial markup is really gone (title back + selectors absent),
-    double-checked across a short interval so we don't catch a mid-navigation blip."""
-    title = await page.title()
-    if any(title and t.lower() == title.lower() for t in CHALLENGE_TITLES):
-        return False
-    for selector in CHALLENGE_SELECTORS:
-        try:
-            if await page.query_selector(selector):
-                return False
-        except Exception:
-            continue
-    await asyncio.sleep(_CF_POLL_INTERVAL)
-    for selector in CHALLENGE_SELECTORS:
-        try:
-            if await page.query_selector(selector):
-                return False
-        except Exception:
-            continue
-    return True
-
-
 async def _camoufox_logic_async(req: V1RequestBase, method: str) -> ChallengeResolutionT:
     """Playwright/Camoufox port of the solve loop. Mirrors _evil_logic_async but
     uses Playwright's page API instead of CDP. GET only for now."""
@@ -647,58 +580,51 @@ async def _camoufox_logic_async(req: V1RequestBase, method: str) -> ChallengeRes
 
     async with _AsyncCamoufox(**launch_kwargs) as browser:
         page = await browser.new_page()
-        await page.goto(req.url, wait_until='domcontentloaded', timeout=int(req.maxTimeout))
 
-        page_title = await page.title()
+        # playwright_captcha's ClickSolver does the detection + checkbox click: it's
+        # shadow-DOM aware, retries, and verifies the real content loaded. It must be
+        # active across navigation, so enter it before goto. Bound the solve to the
+        # request budget so a stuck challenge still fails as a classified timeout.
+        budget = max(5.0, (int(req.maxTimeout) / 1000) - CHALLENGE_SOLVE_MARGIN)
+        async with _ClickSolver(framework=_FrameworkType.CAMOUFOX, page=page) as solver:
+            await page.goto(req.url, wait_until='domcontentloaded', timeout=int(req.maxTimeout))
 
-        # Access denied (IP ban) detection
-        for title in ACCESS_DENIED_TITLES:
-            if page_title and page_title.startswith(title):
-                raise Exception('[ip_banned] Cloudflare has blocked this request (Camoufox). '
-                                'Probably your IP is banned for this site.')
+            page_title = await page.title()
+            for title in ACCESS_DENIED_TITLES:
+                if page_title and page_title.startswith(title):
+                    raise Exception('[ip_banned] Cloudflare has blocked this request (Camoufox). '
+                                    'Probably your IP is banned for this site.')
 
-        # Challenge detection by title, then by selector
-        challenge_found = any(page_title and t.lower() == page_title.lower()
-                              for t in CHALLENGE_TITLES)
-        if not challenge_found:
-            for selector in CHALLENGE_SELECTORS:
-                try:
-                    if await page.query_selector(selector):
-                        challenge_found = True
-                        break
-                except Exception:
-                    continue
-
-        if challenge_found:
-            logging.info("Challenge detected (Camoufox). Title: %s", page_title)
-            # A Turnstile interstitial does not clear on its own — it has to be
-            # clicked. Poll for it to go, and whenever the widget is up and its token
-            # isn't filled yet, humanized-click its checkbox (on a cooldown).
-            deadline = request_start + (int(req.maxTimeout) / 1000) - CHALLENGE_SOLVE_MARGIN
-            clicks = 0
-            next_click = 0.0
-            while True:
-                if await _cf_challenge_gone(page):
-                    break
-                if time.time() >= deadline:
-                    raise Exception('[js_timeout] Camoufox: challenge did not clear '
-                                    'within the time budget.')
-                if time.time() >= next_click:
-                    clicked = False
+            challenge_found = any(page_title and t.lower() == page_title.lower()
+                                  for t in CHALLENGE_TITLES)
+            if not challenge_found:
+                for selector in CHALLENGE_SELECTORS:
                     try:
-                        if not await _cf_checkbox_answered(page):
-                            clicked = await _cf_click_checkbox(page)
+                        if await page.query_selector(selector):
+                            challenge_found = True
+                            break
                     except Exception:
-                        clicked = False
-                    if clicked:
-                        clicks += 1
-                        logging.info("Clicked the challenge checkbox (Camoufox, attempt %d)", clicks)
-                    next_click = time.time() + (_CF_CLICK_COOLDOWN if clicked else _CF_PROBE_INTERVAL)
-                await asyncio.sleep(_CF_POLL_INTERVAL)
+                        continue
 
+            if challenge_found:
+                logging.info("Challenge detected (Camoufox). Title: %s — solving via playwright_captcha",
+                             page_title)
+                try:
+                    await asyncio.wait_for(
+                        solver.solve_captcha(captcha_container=page,
+                                             captcha_type=_CaptchaType.CLOUDFLARE_INTERSTITIAL),
+                        timeout=budget)
+                except asyncio.TimeoutError:
+                    raise Exception('[js_timeout] Camoufox: challenge did not clear within the time budget.')
+
+        # Verify the interstitial is really gone before reporting success.
+        if challenge_found:
+            final_title = await page.title()
+            if any(final_title and t.lower() == final_title.lower() for t in CHALLENGE_TITLES):
+                raise Exception('[js_timeout] Camoufox: challenge still present after solve attempt.')
             if SOLVE_WAIT > 0:
                 await asyncio.sleep(SOLVE_WAIT)
-            logging.info("Challenge solved! (Camoufox, %d click(s))", clicks)
+            logging.info("Challenge solved! (Camoufox)")
             res.message = "Challenge solved!"
         else:
             logging.info("Challenge not detected! (Camoufox)")
