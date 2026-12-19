@@ -83,7 +83,12 @@ RUN if [ "$TARGETARCH" = "amd64" ]; then \
       # and the browser cache to the runtime user so Camoufox can read (and decompress)
       # the model at launch instead of trying — and failing — to re-download it.
       && chmod -R a+rX /usr/local/lib/python3.13/site-packages/fpgen/data \
-      && chown -R flaresolverr:flaresolverr /usr/local/lib/python3.13/site-packages/fpgen/data /opt/cache; \
+      # playwright_captcha writes a generated init script into its own package dir at
+      # runtime, so the runtime user needs to own it too.
+      && chown -R flaresolverr:flaresolverr \
+           /usr/local/lib/python3.13/site-packages/fpgen/data \
+           /usr/local/lib/python3.13/site-packages/playwright_captcha \
+           /opt/cache; \
     fi
 
 USER flaresolverr
