@@ -86,6 +86,24 @@ MAX_CONCURRENT_SOLVES = int(os.environ.get('MAX_CONCURRENT_SOLVES', str(max(1, _
 _solve_semaphore = threading.BoundedSemaphore(MAX_CONCURRENT_SOLVES) if MAX_CONCURRENT_SOLVES > 0 else None
 _concurrency_lock = threading.Lock()
 
+# Optional second engine. When a Chrome/nodriver solve fails and CAMOUFOX_FALLBACK
+# is on, retry the request once with Camoufox (a stealth Firefox) driven by
+# Playwright. Firefox presents a different fingerprint, so it clears some Cloudflare
+# configs Chromium can't. Off by default; it roughly doubles the time on a miss, and
+# it won't help an IP-reputation block (same egress IP). amd64 only — Camoufox ships
+# an amd64 Firefox; on arm64 leave it off. GET requests only for now.
+CAMOUFOX_FALLBACK = os.environ.get('CAMOUFOX_FALLBACK', 'false').lower() in ('true', '1', 'yes')
+try:
+    from camoufox.async_api import AsyncCamoufox as _AsyncCamoufox
+    _CAMOUFOX_IMPORTABLE = True
+except Exception:
+    _AsyncCamoufox = None
+    _CAMOUFOX_IMPORTABLE = False
+
+
+def _camoufox_available() -> bool:
+    return _CAMOUFOX_IMPORTABLE
+
 # Lightweight in-memory metrics for the /stats dashboard (reset on restart).
 _MAX_RECENT_FAILURES = 25
 _metrics = {
@@ -99,6 +117,8 @@ _metrics = {
     'recent_failures': [],   # newest first: {time, url, reason, message}
     'active_solves': 0,      # browser solves running right now
     'peak_concurrent': 0,    # high-water mark of concurrent solves
+    'camoufox_attempts': 0,  # times the Camoufox fallback was tried
+    'camoufox_solved': 0,    # times the Camoufox fallback succeeded
 }
 
 # Human-readable labels for the failure reason tags emitted by the solve loop.
@@ -168,6 +188,9 @@ def get_stats() -> dict:
         'max_concurrent': MAX_CONCURRENT_SOLVES,
         'active_solves': _metrics['active_solves'],
         'peak_concurrent': _metrics['peak_concurrent'],
+        'camoufox_fallback': CAMOUFOX_FALLBACK and _camoufox_available(),
+        'camoufox_attempts': _metrics['camoufox_attempts'],
+        'camoufox_solved': _metrics['camoufox_solved'],
         'requests': _metrics['requests'],
         'cache_hits': _metrics['cache_hits'],
         'solved': _metrics['solved'],
@@ -408,9 +431,9 @@ def _cmd_sessions_destroy(req: V1RequestBase) -> V1ResponseBase:
 def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
     timeout = int(req.maxTimeout) / 1000
 
-    # Concurrency cap: wait up to the request's own budget for a free solve slot.
-    # This keeps a burst from launching N Chromes at once and starving them all
-    # into timeouts; excess requests queue, and only give up if no slot frees in time.
+    # Concurrency cap: one slot covers the whole solve (Chrome + any Camoufox
+    # fallback). Excess requests queue up to their own budget for a free slot;
+    # this keeps a burst from launching N browsers at once and starving them all.
     if _solve_semaphore is not None:
         if not _solve_semaphore.acquire(timeout=max(1.0, timeout)):
             raise Exception(
@@ -422,6 +445,33 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
         if _metrics['active_solves'] > _metrics['peak_concurrent']:
             _metrics['peak_concurrent'] = _metrics['active_solves']
 
+    try:
+        try:
+            return _solve_with_chrome(req, method)
+        except Exception as chrome_err:
+            # Auto-fallback: retry once with Camoufox (stealth Firefox). Its different
+            # fingerprint clears some Cloudflare configs Chromium can't. Only for a
+            # non-session GET, when enabled and importable. Doubles time on a miss and
+            # won't help an IP-reputation block, but costs nothing on the common path.
+            if (CAMOUFOX_FALLBACK and not req.session and method == 'GET'
+                    and _camoufox_available()):
+                logging.warning("Chrome solve failed (%s) — retrying with Camoufox",
+                                str(chrome_err).replace('\n', ' ')[:160])
+                _metrics['camoufox_attempts'] += 1
+                res = _solve_with_camoufox(req, method)
+                _metrics['camoufox_solved'] += 1
+                return res
+            raise
+    finally:
+        with _concurrency_lock:
+            _metrics['active_solves'] -= 1
+        if _solve_semaphore is not None:
+            _solve_semaphore.release()
+
+
+def _solve_with_chrome(req: V1RequestBase, method: str) -> ChallengeResolutionT:
+    """Primary solve path: real Google Chrome driven by nodriver over CDP."""
+    timeout = int(req.maxTimeout) / 1000
     browser, tab = None, None
     try:
         if req.session:
@@ -449,10 +499,149 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
         if not req.session and browser is not None:
             utils.run_async(utils.close_browser(browser))
             logging.debug('A used browser instance has been destroyed')
-        with _concurrency_lock:
-            _metrics['active_solves'] -= 1
-        if _solve_semaphore is not None:
-            _solve_semaphore.release()
+
+
+def _camoufox_proxy(req: V1RequestBase):
+    """Build a Playwright proxy dict from the per-request proxy or the PROXY_* env."""
+    url = user = pwd = None
+    p = getattr(req, 'proxy', None)
+    if isinstance(p, dict) and p.get('url'):
+        url, user, pwd = p.get('url'), p.get('username'), p.get('password')
+    if not url:
+        url = os.environ.get('PROXY_URL')
+        user = os.environ.get('PROXY_USERNAME')
+        pwd = os.environ.get('PROXY_PASSWORD')
+    if not url:
+        return None
+    proxy = {'server': url}
+    if user:
+        proxy['username'] = user
+    if pwd:
+        proxy['password'] = pwd
+    return proxy
+
+
+def _solve_with_camoufox(req: V1RequestBase, method: str) -> ChallengeResolutionT:
+    """Fallback solve path: Camoufox (stealth Firefox) driven by Playwright."""
+    timeout = int(req.maxTimeout) / 1000
+    try:
+        return utils.run_async(_camoufox_logic_async(req, method), timeout=timeout)
+    except (asyncio.TimeoutError, TimeoutError):
+        raise Exception(f'Error solving the challenge (Camoufox). Timeout after {timeout} seconds.')
+    except Exception as e:
+        raise Exception('Error solving the challenge (Camoufox). ' + str(e).replace('\n', '\\n'))
+
+
+async def _camoufox_logic_async(req: V1RequestBase, method: str) -> ChallengeResolutionT:
+    """Playwright/Camoufox port of the solve loop. Mirrors _evil_logic_async but
+    uses Playwright's page API instead of CDP. GET only for now."""
+    if method != 'GET':
+        raise Exception('Camoufox fallback currently supports GET requests only')
+
+    request_start = time.time()
+    res = ChallengeResolutionT({})
+    res.status = STATUS_OK
+    res.message = ""
+
+    launch_kwargs = {'headless': True}
+    proxy = _camoufox_proxy(req)
+    if proxy:
+        launch_kwargs['proxy'] = proxy
+
+    async with _AsyncCamoufox(**launch_kwargs) as browser:
+        page = await browser.new_page()
+        await page.goto(req.url, wait_until='domcontentloaded', timeout=int(req.maxTimeout))
+
+        page_title = await page.title()
+
+        # Access denied (IP ban) detection
+        for title in ACCESS_DENIED_TITLES:
+            if page_title and page_title.startswith(title):
+                raise Exception('[ip_banned] Cloudflare has blocked this request (Camoufox). '
+                                'Probably your IP is banned for this site.')
+
+        # Challenge detection by title, then by selector
+        challenge_found = any(page_title and t.lower() == page_title.lower()
+                              for t in CHALLENGE_TITLES)
+        if not challenge_found:
+            for selector in CHALLENGE_SELECTORS:
+                try:
+                    if await page.query_selector(selector):
+                        challenge_found = True
+                        break
+                except Exception:
+                    continue
+
+        if challenge_found:
+            logging.info("Challenge detected (Camoufox). Title: %s", page_title)
+            # Classified exit a few seconds before the hard maxTimeout.
+            deadline = request_start + (int(req.maxTimeout) / 1000) - CHALLENGE_SOLVE_MARGIN
+            while True:
+                if time.time() >= deadline:
+                    raise Exception('[js_timeout] Camoufox: challenge did not clear '
+                                    'within the time budget.')
+                await asyncio.sleep(SHORT_TIMEOUT)
+
+                current_title = await page.title()
+                title_changed = not any(current_title and t.lower() == current_title.lower()
+                                        for t in CHALLENGE_TITLES)
+                if title_changed:
+                    selectors_gone = True
+                    for selector in CHALLENGE_SELECTORS:
+                        try:
+                            if await page.query_selector(selector):
+                                selectors_gone = False
+                                break
+                        except Exception:
+                            continue
+                    if selectors_gone:
+                        break
+
+            if SOLVE_WAIT > 0:
+                await asyncio.sleep(SOLVE_WAIT)
+            logging.info("Challenge solved! (Camoufox)")
+            res.message = "Challenge solved!"
+        else:
+            logging.info("Challenge not detected! (Camoufox)")
+            res.message = "Challenge not detected!"
+
+        challenge_res = ChallengeResolutionResultT({})
+        challenge_res.url = page.url
+        challenge_res.status = 200
+
+        try:
+            pw_cookies = await page.context.cookies()
+            challenge_res.cookies = [
+                {
+                    'name': c.get('name'),
+                    'value': c.get('value'),
+                    'domain': c.get('domain', ''),
+                    'path': c.get('path', '/'),
+                    'expires': c.get('expires', -1),
+                    'httpOnly': c.get('httpOnly', False),
+                    'secure': c.get('secure', False),
+                    'sameSite': c.get('sameSite', 'None'),
+                }
+                for c in pw_cookies
+            ]
+        except Exception as e:
+            logging.debug("Error getting cookies (Camoufox): %s", str(e))
+            challenge_res.cookies = []
+
+        try:
+            challenge_res.userAgent = await page.evaluate("() => navigator.userAgent")
+        except Exception:
+            challenge_res.userAgent = utils.get_user_agent()
+        challenge_res.turnstile_token = None
+
+        if not req.returnOnlyCookies:
+            challenge_res.headers = {}
+            if req.waitInSeconds and req.waitInSeconds > 0:
+                await asyncio.sleep(req.waitInSeconds)
+            challenge_res.response = await page.content()
+
+        res.result = challenge_res
+        return res
 
 
 async def click_verify_async(tab, num_tabs: int = 1):

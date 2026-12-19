@@ -38,7 +38,9 @@ RUN dpkg -i /libgl1-mesa-dri.deb \
          curl -fsSL https://dl.google.com/linux/linux_signing_key.pub | gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg \
          && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" > /etc/apt/sources.list.d/google-chrome.list \
          && apt-get update \
-         && apt-get install -y --no-install-recommends google-chrome-stable; \
+         # libdbus-glib-1-2 is the one Firefox runtime lib Chrome doesn't pull in,
+         # needed by the optional Camoufox fallback engine (amd64 only).
+         && apt-get install -y --no-install-recommends google-chrome-stable libdbus-glib-1-2; \
        else \
          apt-get install -y --no-install-recommends chromium chromium-common; \
        fi \
@@ -58,6 +60,9 @@ VOLUME /config
 # Install Python dependencies
 COPY requirements.txt .
 RUN pip install -r requirements.txt \
+    # Optional fallback engine (amd64 only): Camoufox = stealth Firefox via Playwright,
+    # used only when CAMOUFOX_FALLBACK=true. Harmless to ship; unused when disabled.
+    && if [ "$TARGETARCH" = "amd64" ]; then pip install "camoufox[geoip]"; fi \
     # Remove temporary files
     && rm -rf /root/.cache
 
@@ -65,6 +70,13 @@ USER flaresolverr
 
 COPY src .
 COPY package.json ../
+
+# Pre-fetch Camoufox's Firefox (amd64 only) as the runtime user so the fallback is
+# ready on first request. Non-fatal: if the download fails, the fallback just stays
+# unavailable and Chrome keeps working as normal.
+RUN if [ "$TARGETARCH" = "amd64" ]; then \
+      python -m camoufox fetch || echo "camoufox fetch failed; fallback will be unavailable"; \
+    fi
 
 EXPOSE 8191
 EXPOSE 8192
