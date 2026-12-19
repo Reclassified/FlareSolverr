@@ -104,6 +104,22 @@ except Exception:
 def _camoufox_available() -> bool:
     return _CAMOUFOX_IMPORTABLE
 
+# Domains routed straight to Camoufox, skipping Chrome entirely (comma-separated
+# host substrings). Use for sites you've found Chrome can't do but Camoufox can, so
+# you don't pay a doomed Chrome attempt first. Also the way to test the engine on a
+# solvable challenge. Independent of CAMOUFOX_FALLBACK.
+CAMOUFOX_DOMAINS = [d.strip().lower() for d in os.environ.get('CAMOUFOX_DOMAINS', '').split(',') if d.strip()]
+
+
+def _use_camoufox_directly(req: V1RequestBase) -> bool:
+    if not (CAMOUFOX_DOMAINS and _camoufox_available()):
+        return False
+    try:
+        host = urlparse(req.url).netloc.lower()
+    except Exception:
+        return False
+    return any(d in host for d in CAMOUFOX_DOMAINS)
+
 # Lightweight in-memory metrics for the /stats dashboard (reset on restart).
 _MAX_RECENT_FAILURES = 25
 _metrics = {
@@ -446,6 +462,13 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
             _metrics['peak_concurrent'] = _metrics['active_solves']
 
     try:
+        # Domains pinned to Camoufox skip Chrome entirely (no fallback to Chrome).
+        if method == 'GET' and not req.session and _use_camoufox_directly(req):
+            logging.info("Routing %s straight to Camoufox (CAMOUFOX_DOMAINS)", req.url)
+            _metrics['camoufox_attempts'] += 1
+            res = _solve_with_camoufox(req, method)
+            _metrics['camoufox_solved'] += 1
+            return res
         try:
             return _solve_with_chrome(req, method)
         except Exception as chrome_err:
