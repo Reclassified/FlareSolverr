@@ -570,10 +570,11 @@ async def _camoufox_logic_async(req: V1RequestBase, method: str) -> ChallengeRes
     res.status = STATUS_OK
     res.message = ""
 
-    # humanize = realistic mouse motion (needed for the checkbox click to be accepted);
-    # geoip = align locale/timezone/geolocation to the egress (or proxy) IP so the
-    # fingerprint is internally consistent instead of reading as a hardened browser.
-    launch_kwargs = {'headless': True, 'humanize': True, 'geoip': True}
+    # os="linux" matches the container host, so the persona's GPU/canvas is consistent
+    # and Camoufox doesn't enable the resistFingerprinting canvas noise that makes it
+    # read as a Tor-like hardened browser (which fails JS challenges). humanize = real
+    # mouse motion; geoip = locale/timezone/geolocation aligned to the egress/proxy IP.
+    launch_kwargs = {'headless': True, 'os': 'linux', 'humanize': True, 'geoip': True}
     proxy = _camoufox_proxy(req)
     if proxy:
         launch_kwargs['proxy'] = proxy
@@ -606,22 +607,45 @@ async def _camoufox_logic_async(req: V1RequestBase, method: str) -> ChallengeRes
                     except Exception:
                         continue
 
+            deadline = request_start + (int(req.maxTimeout) / 1000) - CHALLENGE_SOLVE_MARGIN
             if challenge_found:
                 logging.info("Challenge detected (Camoufox). Title: %s — solving via playwright_captcha",
                              page_title)
+                # Turnstile/interactive interstitials have a clickable iframe the solver
+                # handles. A pure-JS interstitial has none ("iframes not found") — that's
+                # expected; it auto-clears once the fingerprint passes, so we fall through
+                # and just wait for it below rather than treating it as a failure.
                 try:
                     await asyncio.wait_for(
                         solver.solve_captcha(captcha_container=page,
                                              captcha_type=_CaptchaType.CLOUDFLARE_INTERSTITIAL),
-                        timeout=budget)
+                        timeout=max(5.0, deadline - time.time()))
                 except asyncio.TimeoutError:
                     raise Exception('[js_timeout] Camoufox: challenge did not clear within the time budget.')
+                except Exception as e:
+                    logging.info("Click solver not applicable (%s) — waiting for the JS challenge to clear",
+                                 str(e).replace('\n', ' ')[:100])
 
-        # Verify the interstitial is really gone before reporting success.
+        # Poll until the interstitial is actually gone — covers both the clicked case
+        # and a pure-JS challenge that clears on its own once the fingerprint passes.
         if challenge_found:
-            final_title = await page.title()
-            if any(final_title and t.lower() == final_title.lower() for t in CHALLENGE_TITLES):
-                raise Exception('[js_timeout] Camoufox: challenge still present after solve attempt.')
+            while True:
+                title_now = await page.title()
+                gone = not any(title_now and t.lower() == title_now.lower() for t in CHALLENGE_TITLES)
+                if gone:
+                    sel_present = False
+                    for selector in CHALLENGE_SELECTORS:
+                        try:
+                            if await page.query_selector(selector):
+                                sel_present = True
+                                break
+                        except Exception:
+                            continue
+                    if not sel_present:
+                        break
+                if time.time() >= deadline:
+                    raise Exception('[js_timeout] Camoufox: challenge still present after solve attempt.')
+                await asyncio.sleep(1.0)
             if SOLVE_WAIT > 0:
                 await asyncio.sleep(SOLVE_WAIT)
             logging.info("Challenge solved! (Camoufox)")
