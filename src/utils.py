@@ -1,4 +1,5 @@
 import asyncio
+import atexit
 import json
 import logging
 import os
@@ -8,15 +9,20 @@ import shutil
 import sys
 import tempfile
 import threading
-import urllib.parse
+import time
 
 import nodriver
+import nodriver.core.util
+
+from auth_proxy import AuthProxyRelay, split_credentials
 
 FLARESOLVERR_VERSION = None
 PLATFORM_VERSION = None
 CHROME_EXE_PATH = None
 USER_AGENT = None
 XVFB_DISPLAY = None
+TEMP_DIR = None
+TEMP_MAX_AGE = 3600
 
 # Persistent async event loop running in a background thread
 _loop = None
@@ -33,7 +39,7 @@ def _ensure_event_loop():
 
 def run_async(coro, timeout=None):
     _ensure_event_loop()
-    if timeout:
+    if timeout is not None:
         coro = asyncio.wait_for(coro, timeout)
     future = asyncio.run_coroutine_threadsafe(coro, _loop)
     return future.result()
@@ -103,86 +109,34 @@ def get_current_platform() -> str:
     return PLATFORM_VERSION
 
 
-def create_proxy_extension(proxy: dict) -> str:
-    parsed_url = urllib.parse.urlparse(proxy['url'])
-    scheme = parsed_url.scheme
-    host = parsed_url.hostname
-    port = parsed_url.port
-    username = proxy['username']
-    password = proxy['password']
-    manifest_json = """
-    {
-        "version": "1.0.0",
-        "manifest_version": 3,
-        "name": "Chrome Proxy",
-        "permissions": [
-            "proxy",
-            "tabs",
-            "storage",
-            "webRequest",
-            "webRequestAuthProvider"
-        ],
-        "host_permissions": [
-          "<all_urls>"
-        ],
-        "background": {
-          "service_worker": "background.js"
-        },
-        "minimum_chrome_version": "76.0.0"
-    }
-    """
+def _use_private_temp_dir():
+    """Keep Chrome's temporary files in a directory of our own, where they are safe to sweep."""
+    global TEMP_DIR
+    if TEMP_DIR is None and os.name != 'nt':
+        TEMP_DIR = tempfile.mkdtemp(prefix='flaresolverr_')
+        os.environ['TMPDIR'] = tempfile.tempdir = TEMP_DIR
+        atexit.register(shutil.rmtree, TEMP_DIR, ignore_errors=True)
 
-    background_js = """
-    var config = {
-        mode: "fixed_servers",
-        rules: {
-            singleProxy: {
-                scheme: "%s",
-                host: "%s",
-                port: %d
-            },
-            bypassList: ["localhost"]
-        }
-    };
 
-    chrome.proxy.settings.set({value: config, scope: "regular"}, function() {});
-
-    function callbackFn(details) {
-        return {
-            authCredentials: {
-                username: "%s",
-                password: "%s"
-            }
-        };
-    }
-
-    chrome.webRequest.onAuthRequired.addListener(
-        callbackFn,
-        { urls: ["<all_urls>"] },
-        ['blocking']
-    );
-    """ % (
-        scheme,
-        host,
-        port,
-        username,
-        password
-    )
-
-    proxy_extension_dir = tempfile.mkdtemp()
-
-    with open(os.path.join(proxy_extension_dir, "manifest.json"), "w") as f:
-        f.write(manifest_json)
-
-    with open(os.path.join(proxy_extension_dir, "background.js"), "w") as f:
-        f.write(background_js)
-
-    return proxy_extension_dir
+def _sweep_temp_dir():
+    """Remove what closed browsers left behind (e.g. interrupted component downloads)."""
+    if TEMP_DIR is None:
+        return
+    for entry in os.scandir(TEMP_DIR):
+        try:
+            if 'Chrome' in entry.name and time.time() - entry.stat().st_mtime > TEMP_MAX_AGE:
+                if entry.is_dir(follow_symlinks=False):
+                    shutil.rmtree(entry.path, ignore_errors=True)
+                else:
+                    os.unlink(entry.path)
+        except OSError:
+            pass
 
 
 async def get_browser(proxy: dict = None):
     """Launch a nodriver browser and return (browser, tab)."""
     logging.debug('Launching web browser...')
+    _use_private_temp_dir()
 
     browser_args = [
         '--no-sandbox',
@@ -206,13 +160,14 @@ async def get_browser(proxy: dict = None):
     if USER_AGENT is not None:
         browser_args.append('--user-agent=%s' % USER_AGENT)
 
-    proxy_extension_dir = None
-    if proxy and all(key in proxy for key in ['url', 'username', 'password']):
-        proxy_extension_dir = create_proxy_extension(proxy)
-        browser_args.append("--disable-features=DisableLoadExtensionCommandLineSwitch")
-        browser_args.append("--load-extension=%s" % os.path.abspath(proxy_extension_dir))
-    elif proxy and 'url' in proxy:
-        proxy_url = proxy['url']
+    relay = None
+    if proxy and proxy.get('url'):
+        _, _, _, username, password = split_credentials(proxy)
+        if username or password:
+            relay = await AuthProxyRelay(proxy).start()
+            proxy_url = relay.url
+        else:
+            proxy_url = proxy['url']
         logging.debug("Using proxy: %s", proxy_url)
         browser_args.append('--proxy-server=%s' % proxy_url)
 
@@ -234,22 +189,57 @@ async def get_browser(proxy: dict = None):
         )
     except Exception as e:
         logging.error("Error starting Chrome: %s" % e)
+        if relay is not None:
+            await relay.stop()
         raise e
 
-    # Clean up proxy extension directory
-    if proxy_extension_dir is not None:
-        shutil.rmtree(proxy_extension_dir, ignore_errors=True)
-
+    browser.auth_proxy_relay = relay
     tab = browser.main_tab
     return browser, tab
 
 
 async def close_browser(browser):
-    """Gracefully close a nodriver browser."""
+    """Close a nodriver browser, wait for it to exit and delete its temporary profile."""
+    process = getattr(browser, '_process', None)
+    if process is not None:
+        # Ask first: a killed Chrome leaves its own temporary files behind
+        try:
+            await asyncio.wait_for(browser.main_tab.send(nodriver.cdp.browser.close()), 2)
+            await asyncio.wait_for(process.wait(), 3)
+        except Exception as e:
+            logging.debug('Browser did not close cleanly, killing it: %s', e or type(e).__name__)
     try:
         browser.stop()
     except Exception:
         pass
+
+    relay = getattr(browser, 'auth_proxy_relay', None)
+    if relay is not None:
+        await relay.stop()
+
+    if process is not None:
+        try:
+            await asyncio.wait_for(process.wait(), 5)
+        except asyncio.TimeoutError:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+
+    # nodriver only removes profiles at interpreter exit, which fills the disk of a long-running server
+    nodriver.core.util.get_registered_instances().discard(browser)
+    config = getattr(browser, 'config', None)
+    if config is None or config.uses_custom_data_dir:
+        return
+    await asyncio.to_thread(_sweep_temp_dir)
+    profile = config.user_data_dir
+    for _ in range(40):
+        # child processes may still be writing for a moment after the main process exits
+        await asyncio.to_thread(shutil.rmtree, profile, ignore_errors=True)
+        await asyncio.sleep(0.1)
+        if not os.path.exists(profile):  # checked after a pause: a late write recreates it
+            return
+    logging.warning("Could not remove browser profile: %s", profile)
 
 
 def get_chrome_exe_path() -> str:
@@ -297,6 +287,7 @@ def get_user_agent() -> str:
     if USER_AGENT is not None:
         return USER_AGENT
 
+    browser = None
     try:
         browser, tab = run_async(get_browser())
         USER_AGENT = run_async(tab.evaluate("navigator.userAgent"))

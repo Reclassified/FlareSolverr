@@ -14,6 +14,7 @@ import nodriver.cdp.page as cdp_page
 import nodriver.cdp.storage as cdp_storage
 from nodriver.cdp.network import CookieParam
 
+import page
 import utils
 from captcha_solvers import get_solver
 from dtos import (STATUS_ERROR, STATUS_OK, ChallengeResolutionResultT,
@@ -71,9 +72,10 @@ CHALLENGE_SOLVE_MARGIN = 3
 CHALLENGE_TYPE_JS = 'js'
 CHALLENGE_TYPE_TURNSTILE = 'turnstile'
 CHALLENGE_TYPE_DDOS_GUARD = 'ddos_guard'
+CHALLENGE_TYPE_HUMAN_CHECK = 'human_check'
 
 # Cookie cache
-cookie_cache = {}  # { domain: { cookies, timestamp, user_agent } }
+cookie_cache = {}  # { (domain, proxy): { cookies, timestamp, user_agent } }
 CACHE_TTL = int(os.environ.get('COOKIE_CACHE_TTL', '1800'))  # 30 min default
 
 # Concurrency cap: how many real browser solves may run at once. Excess requests
@@ -107,6 +109,7 @@ FAILURE_REASON_LABELS = {
     'captcha_required': 'Interactive Turnstile, no solver configured',
     'turnstile_unsolved': 'Turnstile not solved in time',
     'ddos_guard': 'DDoS-Guard not cleared',
+    'human_check': 'Site asks for a human check (checkbox)',
     'js_timeout': 'JS challenge did not clear (IP/fingerprint?)',
     'busy': 'Solver at capacity (no free slot)',
     'timeout': 'Timed out',
@@ -187,17 +190,27 @@ def _get_captcha_solver():
     return _captcha_solver
 
 
-def _get_cached_cookies(url):
-    domain = urlparse(url).netloc
-    entry = cookie_cache.get(domain)
+def _cache_key(req: V1RequestBase):
+    # Clearance is tied to the exit IP, so cookies obtained through one proxy are useless for another.
+    proxy = req.proxy or {}
+    return urlparse(req.url).netloc, proxy.get('url'), proxy.get('username')
+
+
+def _get_cached_cookies(req: V1RequestBase):
+    # Requests that need a real page visit can't be answered from the cache
+    if req.session or req.cookies or req.returnScreenshot or req.tabs_till_verify is not None:
+        return None
+    entry = cookie_cache.get(_cache_key(req))
     if entry and time.time() - entry['timestamp'] < CACHE_TTL:
         return entry
     return None
 
 
-def _cache_cookies(url, cookies, user_agent):
-    domain = urlparse(url).netloc
-    cookie_cache[domain] = {
+def _cache_cookies(req: V1RequestBase, cookies, user_agent):
+    # Sessions and caller-supplied cookies are private to that caller
+    if CACHE_TTL <= 0 or not cookies or req.session or req.cookies:
+        return
+    cookie_cache[_cache_key(req)] = {
         'cookies': cookies,
         'user_agent': user_agent,
         'timestamp': time.time()
@@ -298,8 +311,8 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
         logging.warning("Request parameter 'download' was removed in FlareSolverr v2.")
 
     # Check cookie cache
-    cached = _get_cached_cookies(req.url)
-    if cached and not req.session:
+    cached = _get_cached_cookies(req)
+    if cached:
         logging.info("Returning cached cookies for %s", urlparse(req.url).netloc)
         res = V1ResponseBase({})
         res.status = STATUS_OK
@@ -320,13 +333,15 @@ def _cmd_request_get(req: V1RequestBase) -> V1ResponseBase:
 
     # Cache cookies on success
     if challenge_res.status == STATUS_OK and challenge_res.result:
-        _cache_cookies(req.url, challenge_res.result.cookies, challenge_res.result.userAgent)
+        _cache_cookies(req, challenge_res.result.cookies, challenge_res.result.userAgent)
 
     return res
 
 
 def _cmd_request_post(req: V1RequestBase) -> V1ResponseBase:
     # do some validations
+    if req.url is None:
+        raise Exception("Request parameter 'url' is mandatory in 'request.post' command.")
     if req.postData is None:
         raise Exception("Request parameter 'postData' is mandatory in 'request.post' command.")
     if req.returnRawHtml is not None:
@@ -334,21 +349,7 @@ def _cmd_request_post(req: V1RequestBase) -> V1ResponseBase:
     if req.download is not None:
         logging.warning("Request parameter 'download' was removed in FlareSolverr v2.")
 
-    # Check cookie cache
-    cached = _get_cached_cookies(req.url)
-    if cached and not req.session:
-        logging.info("Returning cached cookies for %s", urlparse(req.url).netloc)
-        res = V1ResponseBase({})
-        res.status = STATUS_OK
-        res.message = "Challenge not detected! (cached)"
-        challenge_res = ChallengeResolutionResultT({})
-        challenge_res.url = req.url
-        challenge_res.status = 200
-        challenge_res.cookies = cached['cookies']
-        challenge_res.userAgent = cached['user_agent']
-        res.solution = challenge_res
-        return res
-
+    # Never answered from the cache: the POST itself has to reach the server
     challenge_res = _resolve_challenge(req, 'POST')
     res = V1ResponseBase({})
     res.status = challenge_res.status
@@ -357,7 +358,7 @@ def _cmd_request_post(req: V1RequestBase) -> V1ResponseBase:
 
     # Cache cookies on success
     if challenge_res.status == STATUS_OK and challenge_res.result:
-        _cache_cookies(req.url, challenge_res.result.cookies, challenge_res.result.userAgent)
+        _cache_cookies(req, challenge_res.result.cookies, challenge_res.result.userAgent)
 
     return res
 
@@ -407,12 +408,14 @@ def _cmd_sessions_destroy(req: V1RequestBase) -> V1ResponseBase:
 
 def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
     timeout = int(req.maxTimeout) / 1000
+    # Queueing and browser start-up count against the caller's budget too
+    deadline = time.time() + timeout
 
     # Concurrency cap: wait up to the request's own budget for a free solve slot.
     # This keeps a burst from launching N Chromes at once and starving them all
     # into timeouts; excess requests queue, and only give up if no slot frees in time.
     if _solve_semaphore is not None:
-        if not _solve_semaphore.acquire(timeout=max(1.0, timeout)):
+        if not _solve_semaphore.acquire(timeout=timeout):
             raise Exception(
                 '[busy] Solver at capacity (MAX_CONCURRENT_SOLVES=%d); no free slot '
                 'within the request budget. Raise the cap or add CPU if this recurs.'
@@ -440,7 +443,10 @@ def _resolve_challenge(req: V1RequestBase, method: str) -> ChallengeResolutionT:
         else:
             browser, tab = utils.run_async(utils.get_browser(req.proxy))
             logging.debug('New browser instance created to perform the request')
-        return utils.run_async(_evil_logic_async(req, browser, tab, method), timeout=timeout)
+        # Resolve it here: the lookup blocks, so it must not first happen inside the event loop
+        utils.get_user_agent()
+        return utils.run_async(_evil_logic_async(req, browser, tab, method, deadline),
+                               timeout=max(0.001, deadline - time.time()))
     except (asyncio.TimeoutError, TimeoutError):
         raise Exception(f'Error solving the challenge. Timeout after {timeout} seconds.')
     except Exception as e:
@@ -555,20 +561,11 @@ async def _resolve_turnstile_captcha_async(req: V1RequestBase, browser, tab):
     # Fall back to click-based solving
     if req.tabs_till_verify is not None:
         logging.debug(f'Navigating to... {req.url} in order to pass the turnstile challenge')
-        await tab.get(req.url)
+        await page.navigate(tab, req.url)
 
-        turnstile_challenge_found = False
-        for selector in TURNSTILE_SELECTORS:
-            try:
-                el = await tab.query_selector(selector)
-                if el:
-                    turnstile_challenge_found = True
-                    logging.info("Turnstile challenge detected. Selector found: " + selector)
-                    break
-            except Exception:
-                continue
-
-        if turnstile_challenge_found:
+        selector = await page.find_selector(tab, TURNSTILE_SELECTORS)
+        if selector:
+            logging.info("Turnstile challenge detected. Selector found: " + selector)
             turnstile_token = await _get_turnstile_token_async(tab=tab, tabs=req.tabs_till_verify)
         else:
             logging.debug('Turnstile challenge not found')
@@ -583,13 +580,20 @@ async def _classify_challenge(tab, page_title) -> str:
         return CHALLENGE_TYPE_DDOS_GUARD
     # A blocking Turnstile widget (iframe / wrapper) — not the response input,
     # which lingers after a solve.
-    for selector in ('iframe[src*="challenges.cloudflare.com"]', '#turnstile-wrapper', '.cf-turnstile'):
-        try:
-            if await tab.query_selector(selector):
-                return CHALLENGE_TYPE_TURNSTILE
-        except Exception:
-            continue
+    if await page.find_selector(tab, ('iframe[src*="challenges.cloudflare.com"]', '#turnstile-wrapper',
+                                      '.cf-turnstile')):
+        return CHALLENGE_TYPE_TURNSTILE
     return CHALLENGE_TYPE_JS
+
+
+async def _classify_unsolved(tab) -> str:
+    """Like _classify_challenge, for a challenge that is still on the page when time runs out."""
+    challenge_type = await _classify_challenge(tab, await page.title(tab))
+    # Cloudflare hides the checkbox itself in a closed shadow root, but its response field is visible
+    if challenge_type == CHALLENGE_TYPE_JS and await page.find_selector(
+            tab, ("input[name='cf-turnstile-response']",)):
+        return CHALLENGE_TYPE_HUMAN_CHECK
+    return challenge_type
 
 
 def _raise_unsolved(challenge_type: str, has_solver: bool):
@@ -603,12 +607,18 @@ def _raise_unsolved(challenge_type: str, has_solver: bool):
                         "solver is configured. Set CAPTCHA_SOLVER and CAPTCHA_API_KEY to handle this tier.")
     if challenge_type == CHALLENGE_TYPE_DDOS_GUARD:
         raise Exception("[ddos_guard] DDoS-Guard challenge did not clear within the time budget.")
+    if challenge_type == CHALLENGE_TYPE_HUMAN_CHECK:
+        raise Exception("[human_check] The site is asking to verify that a human is present (checkbox) "
+                        "and this was not passed within the time budget.")
     raise Exception("[js_timeout] Cloudflare JS challenge did not clear within the time budget "
                     "(commonly IP reputation or a browser-fingerprint mismatch, not necessarily a bug).")
 
 
-async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> ChallengeResolutionT:
-    request_start = time.time()
+async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str,
+                            deadline: float) -> ChallengeResolutionT:
+    # Stop solving a little before the hard limit, so failures report *why* instead of an opaque
+    # "Timeout after Ns".
+    solve_deadline = deadline - min(CHALLENGE_SOLVE_MARGIN, int(req.maxTimeout) / 1000 * 0.2)
     res = ChallengeResolutionT({})
     res.status = STATUS_OK
     res.message = ""
@@ -642,9 +652,14 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         await _post_request_async(req, tab)
     else:
         if req.tabs_till_verify is None:
-            await tab.get(req.url)
+            await page.navigate(tab, req.url)
         else:
-            turnstile_token = await _resolve_turnstile_captcha_async(req, browser, tab)
+            try:
+                turnstile_token = await asyncio.wait_for(
+                    _resolve_turnstile_captcha_async(req, browser, tab), max(0.1, solve_deadline - time.time()))
+            except asyncio.TimeoutError:
+                final_type = await _classify_unsolved(tab)
+                _raise_unsolved(final_type, _get_captcha_solver().__class__.__name__ != 'NoOpSolver')
 
     # Set cookies if required
     if req.cookies is not None and len(req.cookies) > 0:
@@ -654,25 +669,26 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                 CookieParam(
                     name=cookie['name'],
                     value=cookie['value'],
-                    domain=cookie.get('domain', ''),
+                    # Without a domain Chrome needs the URL to know where the cookie belongs
+                    url=None if cookie.get('domain') else req.url,
+                    domain=cookie.get('domain') or None,
                     path=cookie.get('path', '/'),
                 )
                 for cookie in req.cookies
             ]
             await tab.send(cdp_storage.set_cookies(cookie_params))
         except Exception as e:
-            logging.debug("Failed to set cookies: %s", str(e))
+            logging.warning("Failed to set cookies: %s", str(e))
         # Reload the page
         if method == 'POST':
             await _post_request_async(req, tab)
         else:
-            await tab.get(req.url)
+            await page.navigate(tab, req.url)
 
     # Wait for the page
-    page_source = await tab.get_content()
     if utils.get_config_log_html():
-        logging.debug(f"Response HTML:\n{page_source}")
-    page_title = await tab.evaluate("document.title")
+        logging.debug(f"Response HTML:\n{await page.content(tab)}")
+    page_title = await page.title(tab)
 
     # Find access denied titles
     for title in ACCESS_DENIED_TITLES:
@@ -680,16 +696,9 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
             raise Exception('[ip_banned] Cloudflare has blocked this request. '
                             'Probably your IP is banned for this site, check in your web browser.')
     # Find access denied selectors
-    for selector in ACCESS_DENIED_SELECTORS:
-        try:
-            el = await tab.query_selector(selector)
-            if el:
-                raise Exception('Cloudflare has blocked this request. '
-                                'Probably your IP is banned for this site, check in your web browser.')
-        except Exception as e:
-            if 'Cloudflare has blocked' in str(e):
-                raise
-            continue
+    if await page.find_selector(tab, ACCESS_DENIED_SELECTORS):
+        raise Exception('[ip_banned] Cloudflare has blocked this request. '
+                        'Probably your IP is banned for this site, check in your web browser.')
 
     # Find challenge by title
     challenge_found = False
@@ -700,15 +709,10 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
             break
     if not challenge_found:
         # Find challenge by selectors
-        for selector in CHALLENGE_SELECTORS:
-            try:
-                el = await tab.query_selector(selector)
-                if el:
-                    challenge_found = True
-                    logging.info("Challenge detected. Selector found: " + selector)
-                    break
-            except Exception:
-                continue
+        selector = await page.find_selector(tab, CHALLENGE_SELECTORS)
+        if selector:
+            challenge_found = True
+            logging.info("Challenge detected. Selector found: " + selector)
 
     attempt = 0
     if challenge_found:
@@ -716,17 +720,12 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         has_solver = solver.__class__.__name__ != 'NoOpSolver'
         challenge_type = await _classify_challenge(tab, page_title)
         logging.info("Challenge type: %s", challenge_type)
-        # Exit with a classified reason a few seconds before the hard maxTimeout,
-        # so failures report *why* instead of an opaque "Timeout after Ns".
-        # Anchored to the request start (not the loop start) so it always lands
-        # before the outer wait_for(maxTimeout), regardless of navigation time.
-        deadline = request_start + (int(req.maxTimeout) / 1000) - CHALLENGE_SOLVE_MARGIN
         while True:
             attempt += 1
 
             # Timed out without clearing -> raise a specific, tagged reason
-            if time.time() >= deadline:
-                final_type = await _classify_challenge(tab, await tab.evaluate("document.title"))
+            if time.time() >= solve_deadline:
+                final_type = await _classify_unsolved(tab)
                 _raise_unsolved(final_type, has_solver)
 
             logging.debug("Waiting for challenge to be solved (attempt %d, type=%s)...", attempt, challenge_type)
@@ -734,30 +733,22 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
             await asyncio.sleep(SHORT_TIMEOUT)
 
             # Check if title has changed
-            current_title = await tab.evaluate("document.title")
+            current_title = await page.title(tab)
             title_changed = True
             for title in CHALLENGE_TITLES:
                 if current_title and title.lower() == current_title.lower():
                     title_changed = False
                     break
 
-            if title_changed:
-                # Check if selectors have disappeared
-                selectors_gone = True
-                for selector in CHALLENGE_SELECTORS:
-                    try:
-                        el = await tab.query_selector(selector)
-                        if el:
-                            selectors_gone = False
-                            break
-                    except Exception:
-                        continue
-
-                if selectors_gone:
-                    break
+            # Solved once the selectors have disappeared too
+            if title_changed and not await page.find_selector(tab, CHALLENGE_SELECTORS):
+                break
 
             # Click verify if stuck
-            await click_verify_async(tab)
+            try:
+                await asyncio.wait_for(click_verify_async(tab), max(0.1, solve_deadline - time.time()))
+            except asyncio.TimeoutError:
+                continue
 
             # Check for Turnstile and try API solve
             if attempt % 3 == 0 and has_solver:
@@ -767,7 +758,8 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
                         "document.querySelector('[data-sitekey]')?.getAttribute('data-sitekey') || ''"
                     )
                     if sitekey:
-                        token = await solver.solve_turnstile(sitekey, req.url)
+                        token = await asyncio.wait_for(solver.solve_turnstile(sitekey, req.url),
+                                                       max(0.1, solve_deadline - time.time()))
                         if token:
                             await tab.evaluate(
                                 f"document.querySelector(\"input[name='cf-turnstile-response']\").value = '{token}'"
@@ -781,6 +773,7 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         # Wait for redirect
         logging.debug("Waiting for redirect")
         await asyncio.sleep(SHORT_TIMEOUT)
+        await page.wait_ready(tab)
 
         # Post-solve wait
         if SOLVE_WAIT > 0:
@@ -794,29 +787,10 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
         res.message = "Challenge not detected!"
 
     challenge_res = ChallengeResolutionResultT({})
-    challenge_res.url = await tab.evaluate("window.location.href")
+    challenge_res.url = await page.js(tab, "window.location.href")
     challenge_res.status = 200
 
-    # Get cookies
-    try:
-        all_cookies = await browser.cookies.get_all()
-        challenge_res.cookies = [
-            {
-                'name': c.name,
-                'value': c.value,
-                'domain': c.domain,
-                'path': c.path,
-                'expires': c.expires if c.expires else -1,
-                'httpOnly': c.http_only,
-                'secure': c.secure,
-                'sameSite': c.same_site.value if c.same_site else 'None',
-            }
-            for c in all_cookies
-        ]
-    except Exception as e:
-        logging.debug("Error getting cookies: %s", str(e))
-        challenge_res.cookies = []
-
+    challenge_res.cookies = await page.get_cookies(tab)
     challenge_res.userAgent = utils.get_user_agent()
     challenge_res.turnstile_token = turnstile_token
 
@@ -827,7 +801,7 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
             logging.info("Waiting " + str(req.waitInSeconds) + " seconds before returning the response...")
             await asyncio.sleep(req.waitInSeconds)
 
-        challenge_res.response = await tab.get_content()
+        challenge_res.response = await page.content(tab)
 
     if req.returnScreenshot:
         try:
@@ -841,7 +815,7 @@ async def _evil_logic_async(req: V1RequestBase, browser, tab, method: str) -> Ch
 
 
 async def _post_request_async(req: V1RequestBase, tab):
-    post_form = f'<form id="hackForm" action="{req.url}" method="POST">'
+    post_form = f'<form id="hackForm" action="{escape(req.url)}" method="POST">'
     query_string = req.postData if req.postData and req.postData[0] != '?' else req.postData[1:] if req.postData else ''
     pairs = query_string.split('&')
     for pair in pairs:
@@ -856,8 +830,7 @@ async def _post_request_async(req: V1RequestBase, tab):
             value = unquote(parts[1]) if len(parts) > 1 else ''
         except Exception:
             value = parts[1] if len(parts) > 1 else ''
-        value = value.replace('"', '&quot;')
-        post_form += f'<input type="text" name="{escape(quote(name))}" value="{escape(quote(value))}"><br>'
+        post_form += f'<input type="text" name="{escape(name)}" value="{escape(value)}"><br>'
     post_form += '</form>'
     html_content = f"""
         <!DOCTYPE html>
@@ -867,4 +840,4 @@ async def _post_request_async(req: V1RequestBase, tab):
             <script>document.getElementById('hackForm').submit();</script>
         </body>
         </html>"""
-    await tab.get("data:text/html;charset=utf-8,{html_content}".format(html_content=html_content))
+    await page.navigate(tab, "data:text/html;charset=utf-8," + quote(html_content), via_form=True)

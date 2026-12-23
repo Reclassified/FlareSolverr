@@ -3,6 +3,20 @@
 This is a fork of the original [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr). Fork-specific changes are
 listed under "Fork" below; entries beneath it are the upstream history this fork is based on.
 
+## Unreleased (fork)
+
+* Fix proxies with a username/password being ignored, which sent requests out directly from the host's own IP.
+* Delete each browser's temporary profile when it closes; they used to pile up in `/tmp`.
+* Wait for pages to finish loading, so slow pages are not cut off and POST requests no longer fail at random.
+* Report unreachable sites and proxies as errors instead of returning (and caching) Chrome's error page.
+* Handle very large pages, and apply request cookies that have no `domain`.
+* Never answer POST from the cookie cache, and keep cache entries separate per proxy.
+* Count queueing time against `maxTimeout`, and report the classified reason when a challenge is not solved,
+  including a new `human_check` reason for sites that show a verification checkbox.
+* Retry page loads that Chrome interrupts while reloading its certificate settings after launch.
+* Require nodriver 0.50.99 or newer, always build on the newest Chrome and nodriver, and publish the Docker image
+  only after `tests_offline` passes in it.
+
 ## v3.7.0 (fork)
 
 * Add a `GET /stats` dashboard (HTML, or JSON with `?format=json`): request counts, cache hit rate, uptime,
