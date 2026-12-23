@@ -2,6 +2,7 @@
 services:
   flaresolverr:
     image: ghcr.io/reclassified/flaresolverr:latest
+    pull_policy: always
     container_name: flaresolverr
     environment:
       - LOG_LEVEL=${LOG_LEVEL:-info}

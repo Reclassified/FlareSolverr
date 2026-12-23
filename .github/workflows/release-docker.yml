@@ -54,6 +54,23 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Every build resolves the newest base image, Chrome and nodriver, so a new upstream release
+      # can break us without any change here. Test the image first and publish only if it passes.
+      - name: Build test image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          pull: true
+          no-cache: true
+          platforms: linux/amd64
+          load: true
+          tags: flaresolverr:test
+
+      - name: Test image
+        run: docker run --rm flaresolverr:test python -m unittest -v tests_offline
+
+      # Reuses the amd64 layers tested above from this job's builder.
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
